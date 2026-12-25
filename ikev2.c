@@ -69,9 +69,83 @@ bad:
 	return NULL;
 }
 
+#ifdef OPENCONNECT_GNUTLS
+static int attribute(xmlNode *n, const char *name, const char *expected)
+{
+	xmlChar *v = xmlGetProp(n, BAD_CAST name);
+	int ok = v && xmlStrEqual(v, BAD_CAST expected);
+	xmlFree(v);
+	return ok;
+}
+
+static int literal(xmlNode *parent, const char *name, const char *expected)
+{
+	xmlNode *n;
+	char *v;
+	int ok;
+	if (child(parent, name, &n) || !n)
+		return 0;
+	v = value(n, 0);
+	ok = v && !strcmp(v, expected);
+	free(v);
+	return ok;
+}
+
+/* This is intentionally a narrow subset of CertificateMatch. Unknown
+ * rules must not silently broaden the set of eligible certificates. */
+static int cert_filter(xmlNode *root, struct ikev2_cert_filter *f)
+{
+	xmlNode *init, *match, *dn, *usage, *key, *n;
+
+	if (child(root, "ClientInitialization", &init) || !init ||
+	    child(init, "CertificateMatch", &match) || !match ||
+	    !literal(match, "MatchOnlyCertsWithEKU", "true") ||
+	    !literal(match, "MatchOnlyCertsWithKU", "false") ||
+	    child(match, "ExtendedKeyUsage", &usage) || !usage ||
+	    child(usage, "CustomExtendedMatchKey", &key) || !key ||
+	    child(match, "DistinguishedName", &dn) || !dn)
+		return -1;
+	for (n = match->children; n; n = n->next)
+		if (n->type == XML_ELEMENT_NODE && n != usage && n != dn &&
+		    !named(n, "MatchOnlyCertsWithEKU") && !named(n, "MatchOnlyCertsWithKU"))
+			return -1;
+	for (n = usage->children; n; n = n->next)
+		if (n->type == XML_ELEMENT_NODE && n != key)
+			return -1;
+	f->eku = value(key, 0);
+	if (!f->eku || strspn(f->eku, "0123456789.") != strlen(f->eku))
+		return -1;
+	for (n = dn->children; n; n = n->next) {
+		xmlNode *pattern, *field;
+		char **slot;
+		if (n->type != XML_ELEMENT_NODE)
+			continue;
+		if (!named(n, "DistinguishedNameDefinition") ||
+		    !attribute(n, "Operator", "Equal") ||
+		    !attribute(n, "Wildcard", "Disabled") ||
+		    !attribute(n, "MatchCase", "Disabled") ||
+		    child(n, "Pattern", &pattern) || !pattern)
+			return -1;
+		for (field = n->children; field; field = field->next)
+			if (field->type == XML_ELEMENT_NODE && field != pattern &&
+			    !named(field, "Name"))
+				return -1;
+		if (literal(n, "Name", "O"))
+			slot = &f->org;
+		else if (literal(n, "Name", "OU"))
+			slot = &f->unit;
+		else
+			return -1;
+		if (*slot || !(*slot = value(pattern, 0)))
+			return -1;
+	}
+	return f->org && f->unit ? 0 : -1;
+}
+#endif
+
 /* Return 1 for an exact match, 0 for no match, -1 for ambiguous,
  * unsupported or malformed input. No URL fallback or network access. */
-static int profile(const char *file, const char *name, char **address)
+static int profile(const char *file, const char *name, char **address, const char *cert)
 {
 	xmlDoc *doc;
 	xmlNode *root, *list, *entry, *n, *auth;
@@ -123,6 +197,24 @@ static int profile(const char *file, const char *name, char **address)
 		free(v);
 		v = NULL;
 	}
+	if (found && cert) {
+#ifdef OPENCONNECT_GNUTLS
+		struct ikev2_cert_filter f = { 0 };
+		int rc = cert_filter(root, &f);
+		if (rc)
+			fprintf(stderr, _("Missing or unsupported CertificateMatch rules\n"));
+		else
+			rc = ikev2_cert_check(cert, &f);
+		free(f.org);
+		free(f.unit);
+		free(f.eku);
+		if (rc)
+			goto out;
+#else
+		fprintf(stderr, _("Certificate matching requires a GnuTLS build\n"));
+		goto out;
+#endif
+	}
 	ret = found != NULL;
 	*address = found;
 	found = NULL;
@@ -162,7 +254,7 @@ static int installed(const char *dir, const char *name)
 			matches = -1;
 			break;
 		}
-		rc = profile(path, name, &address);
+		rc = profile(path, name, &address, NULL);
 		free(address);
 		if (rc < 0 || (rc == 1 && ++matches > 1)) {
 			matches = -1;
@@ -176,14 +268,16 @@ static int installed(const char *dir, const char *name)
 
 int ikev2_command(int argc, char **argv)
 {
-	if (argc == 3 && !strcmp(argv[0], "check")) {
+	if ((argc == 3 || argc == 4) && !strcmp(argv[0], "check")) {
 		char *address = NULL;
-		if (profile(argv[1], argv[2], &address) != 1) {
-			fprintf(stderr, _("Expected one IPsec profile allowing EAP-AnyConnect\n"));
+		if (profile(argv[1], argv[2], &address, argc == 4 ? argv[3] : NULL) != 1) {
+			fprintf(stderr, _("IPsec profile or certificate check failed\n"));
 			return 1;
 		}
 		printf("HostAddress=%s\nPrimaryProtocol=IPsec\nStandardAuthenticationOnly=false\n", address);
 		free(address);
+		if (argc == 4)
+			puts("CertificateMatch=yes");
 		return 0;
 	}
 #ifndef _WIN32
@@ -208,6 +302,6 @@ int ikev2_command(int argc, char **argv)
 		return 1;
 	}
 #endif
-	fprintf(stderr, _("Usage: openconnect --ikev2 check XML NAME | connect NAME | stats | disconnect\n"));
+	fprintf(stderr, _("Usage: openconnect --ikev2 check XML NAME [PEM] | connect NAME | stats | disconnect\n"));
 	return 2;
 }

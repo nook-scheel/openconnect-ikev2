@@ -499,9 +499,12 @@ Report version number
 .B \-v,\-\-verbose
 More output (may be specified multiple times for additional output)
 .TP
-.B \-\-ikev2 check XML NAME
+.B \-\-ikev2 check XML NAME [PEM]
 Check that XML contains one IPsec entry with an exact display name NAME
 and permits EAP-AnyConnect. This command does not contact the server.
+With GnuTLS, optionally supply a PEM public certificate (or - for stdin)
+to check dates, O, OU and extended key usages against a supported
+CertificateMatch profile. This is not a chain or revocation check.
 .TP
 .B \-\-ikev2 connect NAME
 Use the installed Cisco agent to connect interactively. The profile must

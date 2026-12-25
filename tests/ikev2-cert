@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+set -eu
+oc="${top_builddir:-..}/openconnect${EXEEXT:-}"
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+command -v openssl >/dev/null || exit 77
+gen() {
+ openssl req -new -x509 -key "$srcdir/certs/user-key-pkcs1.pem" -days 1 \
+  -subj '/O=Example Inc/OU=VPN Users/CN=Test' -addext "extendedKeyUsage=$1" -out "$d/leaf.pem"
+}
+cat >"$d/base" <<'XML'
+<AnyConnectProfile>
+<ClientInitialization>
+<CertificateMatch>
+<MatchOnlyCertsWithEKU>true</MatchOnlyCertsWithEKU>
+<MatchOnlyCertsWithKU>false</MatchOnlyCertsWithKU>
+<ExtendedKeyUsage><CustomExtendedMatchKey>1.2.3.4</CustomExtendedMatchKey></ExtendedKeyUsage>
+<DistinguishedName>
+<DistinguishedNameDefinition Operator="Equal" Wildcard="Disabled" MatchCase="Disabled">
+<Name>OU</Name><Pattern>VPN Users</Pattern></DistinguishedNameDefinition>
+<DistinguishedNameDefinition Operator="Equal" Wildcard="Disabled" MatchCase="Disabled">
+<Name>O</Name><Pattern>example inc</Pattern></DistinguishedNameDefinition>
+</DistinguishedName></CertificateMatch></ClientInitialization>
+<ServerList><HostEntry><HostName>DC</HostName><HostAddress>vpn.example.org</HostAddress>
+<PrimaryProtocol>IPsec</PrimaryProtocol></HostEntry></ServerList></AnyConnectProfile>
+XML
+check() { "$oc" --ikev2 check "$d/profile" DC "$1"; }
+reject() {
+ rc=0
+ check "$1" >"$d/output" 2>"$d/errors" || rc=$?
+ test "$rc" = 1 && test ! -s "$d/output" || exit 1
+}
+gen 'clientAuth,1.2.3.4'
+cp "$d/base" "$d/profile"
+check "$d/leaf.pem" | grep -Fx 'CertificateMatch=yes'
+check - <"$d/leaf.pem" | grep -Fx 'CertificateMatch=yes'
+reject "$d/base"
+reject "$d/missing"
+cat "$d/leaf.pem" "$d/leaf.pem" >"$d/bundle"
+reject "$d/bundle"
+for change in 's/example inc/wrong/' 's/VPN Users/Staff/' 's/1\.2\.3\.4/1.2.3.5/' \
+ 's/Equal/NotEqual/' 's/MatchCase="Disabled"/MatchCase="Enabled"/' \
+ 's/<CertificateMatch>/<CertificateMatch><Extra\/>/' 's/<Name>O</<Name>OU</' \
+ 's/Wildcard="Disabled"/Wildcard="Enabled"/' 's/MatchOnlyCertsWithKU>false/MatchOnlyCertsWithKU>true/'; do
+ sed "$change" "$d/base" >"$d/profile"
+ reject "$d/leaf.pem"
+done
+cp "$d/base" "$d/profile"
+gen 'clientAuth'
+reject "$d/leaf.pem"
+gen '1.2.3.4'
+reject "$d/leaf.pem"

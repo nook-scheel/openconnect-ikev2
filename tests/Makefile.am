@@ -74,7 +74,10 @@ EXTRA_DIST = certs/ca.pem certs/ca-key.pem certs/user-cert.pem $(USER_KEYS) $(US
 
 dist_check_SCRIPTS = autocompletion symbols
 TESTS = autocompletion symbols ikev2-profile
-EXTRA_DIST += ikev2-profile
+EXTRA_DIST += ikev2-profile ikev2-cert
+if OPENCONNECT_GNUTLS
+TESTS += ikev2-cert
+endif
 
 dist_check_SCRIPTS += dtls-psk sigterm pulse-ping
 if HAVE_NETNS

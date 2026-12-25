@@ -1024,7 +1024,7 @@ static void usage(void)
 	printf("  -h, --help                      %s\n", _("Display help text"));
 
 	print_supported_protocols_usage();
-	printf("  --ikev2 check XML NAME          %s\n", _("Check a Cisco IPsec profile offline"));
+	printf("  --ikev2 check XML NAME [PEM]    %s\n", _("Check a Cisco IPsec profile offline"));
 #ifndef _WIN32
 	printf("  --ikev2 connect NAME | stats | disconnect   %s\n", _("Use the installed Cisco agent"));
 #endif
