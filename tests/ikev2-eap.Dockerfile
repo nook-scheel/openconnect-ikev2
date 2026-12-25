@@ -15,3 +15,5 @@ RUN cd /opt/strongswan/src/libcharon && \
     file=sa/ikev2/authenticators/eap_authenticator.c && \
     sed -i '/server requested vendor specific EAP method/s/",$/"/' "$file" && \
     make -j3 && make install
+COPY oc-eap-bind.patch /tmp/oc-eap-bind.patch
+RUN cd /opt/strongswan/src/libcharon && patch --fuzz=0 -p1 < /tmp/oc-eap-bind.patch && make -j3 && make install

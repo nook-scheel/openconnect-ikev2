@@ -1,0 +1,34 @@
+--- a/sa/ikev2/authenticators/eap_authenticator.c
++++ b/sa/ikev2/authenticators/eap_authenticator.c
+@@ -149,2 +149,29 @@
+-	return charon->eap->create_instance(charon->eap, type, vendor,
+-										role, server, peer);
++	eap_method_t *method = charon->eap->create_instance(charon->eap, type,
++														vendor, role, server, peer);
++	/* Pass only the IKE initiator's signed octets to the lab method.
++	 * This never changes the IKE verifier, negotiated algorithms or MSK. */
++	if (method && vendor == 9 && type == 0x44425250)
++	{
++		bool (*bind)(eap_method_t*, chunk_t) = lib->get(lib, "oc-eap-bind-v1");
++		if (bind)
++		{
++			bool verify = role == EAP_SERVER;
++			ike_sa_t *sa = this->ike_sa;
++			keymat_v2_t *km = (keymat_v2_t*)sa->get_keymat(sa);
++			chunk_t init = verify ? this->received_init : this->sent_init;
++			chunk_t nonce = verify ? this->sent_nonce : this->received_nonce;
++			identification_t *id = verify ? sa->get_other_id(sa) : sa->get_my_id(sa);
++			chunk_t octets = chunk_empty;
++			bool ok = id && init.len && nonce.len &&
++				km->get_auth_octets(km, verify, init, nonce, this->int_auth,
++									this->ppk, id, this->reserved, &octets, NULL) &&
++				octets.len && bind(method, octets);
++			chunk_clear(&octets);
++			if (!ok)
++			{
++				method->destroy(method);
++				return NULL;
++			}
++		}
++	}
++	return method;

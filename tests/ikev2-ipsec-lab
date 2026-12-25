@@ -152,12 +152,24 @@ leaf unrelated Staff
 if [ "$1" != eap-filter ]; then leaf matching 'VPN Users'; fi
 if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
+case "$mode" in
+eap|eap-redirect|eap-gateway|eap-wrong-key)
+	docker exec "$client" cat /etc/swanctl/x509/matching.pem |
+		docker exec -i "$server" sh -ec 'cat >/tmp/expected.pem
+		openssl crl2pkcs7 -nocrl -certfile /tmp/expected.pem -outform DER -out /tmp/expected.p7b'
+	if [ "$mode" = eap-wrong-key ]; then
+		docker exec "$client" cat /etc/swanctl/x509/unrelated.pem |
+			docker exec -i "$server" sh -ec 'cat >/tmp/expected.pem; test -s /tmp/expected.pem'
+	fi ;;
+esac
 fi
 configure() {
 	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" "$origin" <<'PEER'
 mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
+proof_setting=
+if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
 local_auth=pubkey
 remote_auth=pubkey
 local_cert="certs = local.pem"
@@ -199,6 +211,7 @@ charon {
   plugins {
     eap-oc {
       profile = DC
+      $proof_setting
       $gateway_settings
       test_redirect = $6
     }
@@ -296,14 +309,21 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap|eap-redirect|eap-gateway) expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
+	eap|eap-redirect|eap-gateway)
+		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
+		expected='OpenConnect stopped at password form' ;;
+	eap-wrong-key)
+		docker exec "$server" grep -F 'Test peer rejected certificate proof' /tmp/ike.log
+		if docker exec "$client" grep -q 'stopped at password form' /tmp/ike.log; then exit 1; fi
+		expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
+	eap-default) expected='OpenConnect certificate proof unavailable' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
 	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
 	eap-filter) expected='OpenConnect certificate selection refused' ;;
 	*) exit 1 ;;
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
-	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ] && [ "$mode" != eap-gateway ]; then
+	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ] && [ "$mode" != eap-gateway ] && [ "$mode" != eap-wrong-key ]; then
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
 	fi
 	echo "PASS $mode certificate challenge"
@@ -392,6 +412,8 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-filter
 	scenario eap-host
 	scenario eap-ambiguous
+	scenario eap-default
+	scenario eap-wrong-key
 	scenario eap-nokey
 	scenario eap
 elif [ "${2-}" = --gateway ]; then

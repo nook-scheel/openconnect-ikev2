@@ -19,4 +19,9 @@ struct oc_eap_ac {
 int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len);
 /* Minimal client introduction in raw EAP format. No credentials. */
 int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity);
+/* Certificate response for the experimental IKE proof exchange. */
+int oc_eap_ac_certificate(const struct oc_eap_ac *state,
+			  const uint8_t *bundle, size_t bundle_len,
+			  const uint8_t *proof, size_t proof_len,
+			  uint8_t *out, size_t capacity);
 #endif

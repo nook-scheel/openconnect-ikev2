@@ -23,6 +23,58 @@ static status_t initiate(eap_method_t *method, eap_payload_t **out)
 		"<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>");
 }
 
+static bool verify_response(struct method *m, struct oc_eap_packet *reply)
+{
+	struct oc_eap_ac init = { .agg.event = OC_AGG_HELLO, .id = 42 };
+	uint8_t prefix[256];
+	const uint8_t *p;
+	size_t left, n;
+	int len = oc_eap_ac_init(&init, prefix, sizeof(prefix));
+	certificate_t *cert;
+	public_key_t *pub;
+	FILE *file;
+	bool ok = FALSE;
+
+	if (!m->signed_octets.len || len <= 12 || reply->len < (size_t)len - 12 ||
+	    memcmp(reply->data, prefix + 12, len - 12))
+		return FALSE;
+	p = reply->data + (len - 12);
+	left = reply->len - (len - 12);
+	if (left < 4 || p[0] || p[1] != 3)
+		return FALSE;
+	n = p[2] * 256U + p[3];
+	if (!n || n > left - 4)
+		return FALSE;
+	file = fopen("/tmp/expected.p7b", "rb");
+	if (!file)
+		return FALSE;
+	for (size_t i = 0; i < n; i++) {
+		if (fgetc(file) != p[4 + i]) {
+			fclose(file);
+			return FALSE;
+		}
+	}
+	ok = fgetc(file) == EOF && !ferror(file);
+	fclose(file);
+	p += 4 + n;
+	left -= 4 + n;
+	if (!ok || left <= 4 || p[0] || p[1] != 1 || p[2] * 256U + p[3] != left - 4)
+		return FALSE;
+	cert = lib->creds->create(lib->creds, CRED_CERTIFICATE, CERT_X509,
+				  BUILD_FROM_FILE, "/tmp/expected.pem", BUILD_END);
+	if (!cert)
+		return FALSE;
+	pub = cert->get_public_key(cert);
+	cert->destroy(cert);
+	if (!pub)
+		return FALSE;
+	ok = pub->verify(pub, SIGN_RSA_EMSA_PKCS1_SHA2_256, NULL, m->signed_octets,
+			 chunk_create((uint8_t *)p + 4, left - 4));
+	pub->destroy(pub);
+	chunk_clear(&m->signed_octets);
+	return ok;
+}
+
 static status_t process_request(eap_method_t *method, eap_payload_t *in,
 				eap_payload_t **out)
 {
@@ -32,9 +84,23 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	xmlNode *root;
 	int ok;
 
-	if (get_id(method) != 41 || oc_eap_read(&reply, data.ptr, data.len) ||
-	    reply.id != 41 || reply.code != OC_EAP_RESPONSE || reply.type != 254 ||
-	    reply.vendor != 9 || reply.method != 0x44425250 || reply.len < 5 ||
+	if (oc_eap_read(&reply, data.ptr, data.len) ||
+	    reply.id != get_id(method) || reply.code != OC_EAP_RESPONSE || reply.type != 254 ||
+	    reply.vendor != 9 || reply.method != 0x44425250 || reply.len < 5)
+		return FAILED;
+	if (reply.id == 42) {
+		if (!verify_response((struct method *)method, &reply)) {
+			DBG1(DBG_IKE, "Test peer rejected certificate proof");
+			return FAILED;
+		}
+		DBG1(DBG_IKE, "Test peer verified certificate proof");
+		set_id(method, 43);
+		return send_fixture(method, out,
+			"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
+			"<auth id='login'><form><input type='password' name='password'/>"
+			"</form></auth></config-auth>");
+	}
+	if (reply.id != 41 ||
 	    reply.data[0] || reply.data[1] || reply.data[2] ||
 	    reply.data[3] != reply.len - 4 ||
 	    oc_agg_read(&xml, (char *)reply.data + 4, reply.len - 4, OC_AGG_IKE))

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Experimental strongSwan adapter. No credentials are transmitted. */
+/* Experimental strongSwan adapter. Lab proof only. No passwords. */
 #include <daemon.h>
 #include <sa/eap/eap_method.h>
 #include <encoding/payloads/eap_payload.h>
@@ -9,6 +9,7 @@
 
 struct method {
 	eap_method_t public;
+	chunk_t signed_octets;
 	struct oc_eap_ac exchange;
 	certificate_t *leaf;
 #ifndef OC_TEST_RESPONDER
@@ -51,6 +52,7 @@ static status_t get_msk(eap_method_t *method, chunk_t *key)
 static void dispose(eap_method_t *method)
 {
 	struct method *m = (struct method *)method;
+	chunk_clear(&m->signed_octets);
 	if (m->leaf)
 		m->leaf->destroy(m->leaf);
 #ifndef OC_TEST_RESPONDER
@@ -268,31 +270,30 @@ static certificate_t *select_leaf(ike_sa_t *sa, const struct ikev2_cert_filter *
 
 /* Look up only the selected key, after releasing the credential enumerator.
  * The key identifier is a lookup hint. Confirm the actual key pair too. */
-static bool matching_key(certificate_t *leaf)
+static private_key_t *matching_key(certificate_t *leaf)
 {
 	x509_t *x509 = (x509_t *)leaf;
 	chunk_t ski = x509->get_subjectKeyIdentifier(x509);
 	public_key_t *pub;
-	private_key_t *key;
+	private_key_t *key = NULL;
 	identification_t *id;
-	bool ok = FALSE;
 
 	if (!ski.len)
-		return FALSE;
+		return NULL;
 	pub = leaf->get_public_key(leaf);
 	if (!pub)
-		return FALSE;
+		return NULL;
 	id = identification_create_from_encoding(ID_KEY_ID, ski);
 	if (id) {
 		key = lib->credmgr->get_private(lib->credmgr, pub->get_type(pub), id, NULL);
 		id->destroy(id);
-		if (key) {
-			ok = key->belongs_to(key, pub);
+		if (key && !key->belongs_to(key, pub)) {
 			key->destroy(key);
+			key = NULL;
 		}
 	}
 	pub->destroy(pub);
-	return ok;
+	return key;
 }
 
 static bool prepare_bundle(struct method *m)
@@ -305,6 +306,48 @@ static bool prepare_bundle(struct method *m)
 	rc = ikev2_cert_bundle(der.ptr, der.len, &m->filter, &m->bundle);
 	chunk_free(&der);
 	return rc == 0;
+}
+
+static status_t certificate_response(struct method *m, eap_payload_t **out)
+{
+	chunk_t signature = chunk_empty;
+	private_key_t *key;
+	uint8_t *wire = NULL;
+	int len;
+	status_t result = FAILED;
+
+	if (!m->signed_octets.len ||
+	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_proof", FALSE, lib->ns)) {
+		DBG1(DBG_IKE, "OpenConnect certificate proof unavailable");
+		return FAILED;
+	}
+	key = matching_key(m->leaf);
+	if (!key) {
+		DBG1(DBG_IKE, "OpenConnect matching private key unavailable");
+		return FAILED;
+	}
+	if (key->get_type(key) != KEY_RSA || key->get_keysize(key) < 2048 ||
+	    !prepare_bundle(m))
+		goto done;
+	DBG1(DBG_IKE, "OpenConnect matched client certificate and key, prepared PKCS7");
+	if (!key->sign(key, SIGN_RSA_EMSA_PKCS1_SHA2_256, NULL, m->signed_octets, &signature))
+		goto done;
+	wire = malloc(UINT16_MAX);
+	if (!wire)
+		goto done;
+	len = oc_eap_ac_certificate(&m->exchange, m->bundle.data, m->bundle.size,
+				    signature.ptr, signature.len, wire, UINT16_MAX);
+	if (len <= 0)
+		goto done;
+	*out = eap_payload_create_data(chunk_create(wire, len));
+	if (*out)
+		result = NEED_MORE;
+done:
+	key->destroy(key);
+	chunk_clear(&m->signed_octets);
+	chunk_clear(&signature);
+	free(wire);
+	return result;
 }
 
 static status_t initiate(eap_method_t *method, eap_payload_t **out)
@@ -335,17 +378,15 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		return FAILED;
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event != OC_AGG_HELLO) {
+		if (m->exchange.agg.event == OC_AGG_PASSWORD)
+			DBG1(DBG_IKE, "OpenConnect stopped at password form");
 		if (m->exchange.agg.event == OC_AGG_CERTIFICATE) {
 			DBG1(DBG_IKE, "OpenConnect received certificate challenge");
 			m->leaf = select_leaf(sa, &m->filter);
 			if (!m->leaf)
 				DBG1(DBG_IKE, "OpenConnect certificate selection refused");
-			else if (!matching_key(m->leaf))
-				DBG1(DBG_IKE, "OpenConnect matching private key unavailable");
-			else if (!prepare_bundle(m))
-				DBG1(DBG_IKE, "OpenConnect certificate encoding failed");
 			else
-				DBG1(DBG_IKE, "OpenConnect matched client certificate and key, prepared PKCS7");
+				return certificate_response(m, out);
 		}
 		return FAILED;
 	}
@@ -376,6 +417,18 @@ static eap_method_t *new_method(identification_t *server, identification_t *peer
 	return &m->public;
 }
 
+/* The patched daemon computes these locally from its own IKE transcript.
+ * There is no API for signing input supplied by the XML peer. */
+static bool bind_octets(eap_method_t *method, chunk_t octets)
+{
+	struct method *m = (struct method *)method;
+
+	if (method->process != process_request || m->signed_octets.ptr || !octets.len)
+		return FALSE;
+	m->signed_octets = chunk_clone(octets);
+	return m->signed_octets.ptr != NULL;
+}
+
 static char *plugin_name(plugin_t *plugin)
 {
 	return "eap-oc";
@@ -399,12 +452,17 @@ static int features(plugin_t *plugin, plugin_feature_t **out)
 
 static void close_plugin(plugin_t *plugin)
 {
+	lib->set(lib, "oc-eap-bind-v1", NULL);
 	free(plugin);
 }
 
 PLUGIN_DEFINE(eap_oc)
 {
 	plugin_t *plugin = calloc(1, sizeof(*plugin));
+	if (plugin && !lib->set(lib, "oc-eap-bind-v1", bind_octets)) {
+		free(plugin);
+		return NULL;
+	}
 	if (plugin) {
 		plugin->get_name = plugin_name;
 		plugin->get_features = features;

@@ -42,7 +42,7 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 	return 0;
 }
 
-int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
+static int init_frame(uint8_t id, uint8_t *out, size_t capacity)
 {
 	static const char xml[] =
 		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
@@ -56,9 +56,7 @@ int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
 	};
 	int len;
 
-	if (!state || !out || state->agg.event != OC_AGG_HELLO)
-		return -EINVAL;
-	request.id = state->id;
+	request.id = id;
 	memcpy(tlv + 4, xml, size);
 	len = oc_ike_eap_reply(&request, tlv, sizeof(tlv), payload, sizeof(payload));
 	if (len < 0)
@@ -68,4 +66,49 @@ int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
 		return -ENOSPC;
 	memcpy(out, payload + 4, len - 4);
 	return len - 4;
+}
+
+int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
+{
+	if (!state || !out || state->agg.event != OC_AGG_HELLO)
+		return -EINVAL;
+	return init_frame(state->id, out, capacity);
+}
+
+static void append_field(uint8_t *out, uint8_t type, const uint8_t *data, size_t len)
+{
+	out[0] = 0;
+	out[1] = type;
+	out[2] = len >> 8;
+	out[3] = len;
+	memcpy(out + 4, data, len);
+}
+
+int oc_eap_ac_certificate(const struct oc_eap_ac *state,
+			  const uint8_t *bundle, size_t bundle_len,
+			  const uint8_t *proof, size_t proof_len,
+			  uint8_t *out, size_t capacity)
+{
+	uint8_t prefix[256];
+	size_t total;
+	int len;
+
+	if (!state || state->agg.event != OC_AGG_CERTIFICATE || !bundle || !bundle_len ||
+	    !proof || !proof_len || !out)
+		return -EINVAL;
+	if (bundle_len > UINT16_MAX || proof_len > UINT16_MAX)
+		return -ENOSPC;
+	len = init_frame(state->id, prefix, sizeof(prefix));
+	if (len < 0)
+		return len;
+	total = len + 8 + bundle_len + proof_len;
+	/* Reserve space for the generic IKE payload header. */
+	if (total > UINT16_MAX - 4 || total > capacity)
+		return -ENOSPC;
+	memcpy(out, prefix, len);
+	out[2] = total >> 8;
+	out[3] = total;
+	append_field(out + len, 3, bundle, bundle_len);
+	append_field(out + len + 4 + bundle_len, 1, proof, proof_len);
+	return (int)total;
 }
