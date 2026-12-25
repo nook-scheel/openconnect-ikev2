@@ -19,6 +19,7 @@
 #include <config.h>
 
 #include "openconnect-internal.h"
+#include "agg-auth.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -582,7 +583,7 @@ static int parse_xml_response(struct openconnect_info *vpninfo,
 			      struct cert_request *cert_rq)
 {
 	struct oc_auth_form *form;
-	xmlDocPtr xml_doc;
+	struct oc_agg_message msg;
 	xmlNode *xml_node;
 	int old_cert_rq_state = 0;
 	int ret;
@@ -605,18 +606,14 @@ static int parse_xml_response(struct openconnect_info *vpninfo,
 	form = calloc(1, sizeof(*form));
 	if (!form)
 		return -ENOMEM;
-	xml_doc = xmlReadMemory(response, strlen(response), NULL, NULL,
-				XML_PARSE_NOERROR|XML_PARSE_RECOVER);
-	if (!xml_doc) {
-		vpn_progress(vpninfo, PRG_ERR,
-			     _("Failed to parse server response\n"));
-		vpn_progress(vpninfo, PRG_DEBUG,
-			     _("Response was:%s\n"), response);
+	ret = oc_agg_read(&msg, response, strlen(response), OC_AGG_SSL);
+	if (ret) {
+		vpn_progress(vpninfo, PRG_ERR, _("Failed to parse server response\n"));
 		free(form);
-		return -EINVAL;
+		return ret;
 	}
 
-	xml_node = xmlDocGetRootElement(xml_doc);
+	xml_node = msg.first;
 	while (xml_node) {
 		ret = 0;
 
@@ -624,11 +621,7 @@ static int parse_xml_response(struct openconnect_info *vpninfo,
 			xml_node = xml_node->next;
 			continue;
 		}
-		if (xmlnode_is_named(xml_node, "config-auth")) {
-			/* if we do have a config-auth node, it is the root element */
-			xml_node = xml_node->children;
-			continue;
-		} else if (xmlnode_is_named(xml_node, "client-cert-request")) {
+		if (xmlnode_is_named(xml_node, "client-cert-request")) {
 			if (cert_rq)
 				cert_rq->state |= CERT1_REQUESTED;
 			else {
@@ -692,11 +685,11 @@ static int parse_xml_response(struct openconnect_info *vpninfo,
 	}
 
 	*formp = form;
-	xmlFreeDoc(xml_doc);
+	oc_agg_release(&msg);
 	return 0;
 
  out:
-	xmlFreeDoc(xml_doc);
+	oc_agg_release(&msg);
 	free_auth_form(form);
 	return ret;
 }

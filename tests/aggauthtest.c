@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+#include <config.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include "../agg-auth.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+#define WRAP(t, body) "<config-auth client='vpn' type='" t "' aggregate-auth-version='2'>" body "</config-auth>"
+#define REQUEST(body) WRAP("auth-request", body)
+#define CERT REQUEST("<client-cert-request/>")
+#define USER "<input type='text' name='username'/>"
+#define PASSWORD "<input type='password' name='password'/>"
+#define FORM(fields) "<auth id='login'><form method='POST'>" fields "</form></auth>"
+#define DONE WRAP("complete", "<auth id='success'/>")
+#define STEP(s, xml) oc_agg_consume(&(s), xml, sizeof(xml)-1)
+
+static int bad(const char *data, size_t len, enum oc_agg_event start)
+{
+	struct oc_agg_exchange x = { .event = start };
+	CHECK(oc_agg_consume(&x, data, len) < 0);
+	CHECK(x.event == OC_AGG_STOP && !x.username_requested);
+	CHECK(STEP(x, CERT) < 0);
+	return 0;
+}
+
+int main(void)
+{
+	struct oc_agg_message msg;
+	struct oc_agg_exchange x = { 0 }, y = { 0 };
+	static const char *invalid[] = {
+		CERT, DONE, REQUEST(FORM(USER)), REQUEST(FORM(PASSWORD PASSWORD)),
+		REQUEST(FORM(USER USER PASSWORD)), REQUEST(FORM(PASSWORD) FORM(PASSWORD)),
+		REQUEST(FORM("<input type='password' name='new_password'/>")),
+		REQUEST(FORM("<input type='password' name='password' second-auth='1'/>")),
+		REQUEST("<client-cert-request/>" FORM(PASSWORD)),
+		REQUEST("<host-scan/>" FORM(PASSWORD)),
+		REQUEST("<multiple-client-cert-request/>"),
+		REQUEST("<auth><error>Login error</error>" FORM(PASSWORD) "</auth>"),
+		REQUEST("<auth><form method='GET'>" PASSWORD "</form></auth>"),
+		REQUEST(FORM(PASSWORD) "<session-token/>"),
+		REQUEST("<config-auth>" FORM(PASSWORD) "</config-auth>"),
+		"<auth/>", "<config-auth/>", "<broken", "<!DOCTYPE config-auth>" REQUEST(FORM(PASSWORD)),
+		"<config-auth client='vpn' type='auth-request' aggregate-auth-version='3'>" FORM(PASSWORD) "</config-auth>"
+	};
+	size_t i;
+	const char legacy[] = "<auth id='legacy'/>";
+	const char incomplete[] = REQUEST(FORM(PASSWORD));
+	CHECK(!oc_agg_read(&msg, legacy, sizeof(legacy)-1, OC_AGG_SSL));
+	CHECK(xmlStrEqual(msg.first->name, BAD_CAST "auth"));
+	oc_agg_release(&msg);
+	CHECK(!msg.doc && !msg.first);
+	CHECK(!oc_agg_read(&msg, DONE, sizeof(DONE)-1, OC_AGG_SSL));
+	CHECK(xmlStrEqual(msg.first->name, BAD_CAST "auth"));
+	oc_agg_release(&msg);
+	CHECK(!STEP(x, CERT) && x.event == OC_AGG_CERTIFICATE);
+	CHECK(!STEP(x, REQUEST("<cert-authenticated/><opaque/>" FORM(PASSWORD))));
+	CHECK(x.event == OC_AGG_PASSWORD && !x.username_requested);
+	CHECK(!STEP(x, DONE) && x.event == OC_AGG_COMPLETE);
+	CHECK(STEP(x, DONE) < 0);
+	CHECK(!STEP(y, CERT));
+	CHECK(!STEP(y, REQUEST(FORM(USER PASSWORD))));
+	CHECK(y.event == OC_AGG_PASSWORD && y.username_requested);
+	CHECK(STEP(y, REQUEST("<error>Denied</error>")) == -EACCES);
+	CHECK(y.event == OC_AGG_STOP && !y.username_requested);
+	y = (struct oc_agg_exchange){ .event = OC_AGG_PASSWORD };
+	CHECK(!STEP(y, WRAP("complete", "<session-id>test</session-id>"
+		"<session-token>example</session-token><auth id='success'><message/></auth>"
+		"<capabilities/><config vpn='private'/>")));
+	CHECK(y.event == OC_AGG_CONFIG_REQUIRED);
+	CHECK(STEP(y, DONE) < 0);
+	y = (struct oc_agg_exchange){ .event = OC_AGG_PASSWORD };
+	CHECK(STEP(y, WRAP("complete", "<auth id='success'><error>Denied</error></auth>")) < 0);
+	CHECK(!bad(DONE, sizeof(DONE)-1, OC_AGG_START));
+	CHECK(!bad(incomplete, sizeof(incomplete)-1, OC_AGG_PASSWORD));
+	CHECK(!bad(incomplete, sizeof(incomplete)-1, OC_AGG_START));
+	CHECK(!bad(incomplete, sizeof(incomplete)-2, OC_AGG_CERTIFICATE));
+	CHECK(!bad(incomplete, sizeof(incomplete), OC_AGG_CERTIFICATE));
+	CHECK(!bad(NULL, 0, OC_AGG_START));
+	CHECK(!bad(CERT, 65536, OC_AGG_START));
+	for (i = 0; i < sizeof(invalid)/sizeof(*invalid); i++)
+		CHECK(!bad(invalid[i], strlen(invalid[i]), OC_AGG_CERTIFICATE));
+	return 0;
+}

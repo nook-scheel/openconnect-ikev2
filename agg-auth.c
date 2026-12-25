@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+#include <config.h>
+#include <errno.h>
+#include <limits.h>
+#include <string.h>
+#include <libxml/parser.h>
+#include "agg-auth.h"
+
+static int tag(xmlNode *n, const char *name)
+{
+	return n && n->type == XML_ELEMENT_NODE && !n->ns &&
+		xmlStrEqual(n->name, BAD_CAST name);
+}
+
+static int attr(xmlNode *n, const char *key, const char *expected)
+{
+	xmlChar *actual = xmlGetProp(n, BAD_CAST key);
+	int ok = actual && xmlStrEqual(actual, BAD_CAST expected);
+	xmlFree(actual);
+	return ok;
+}
+
+void oc_agg_release(struct oc_agg_message *msg)
+{
+	xmlFreeDoc(msg->doc);
+	*msg = (struct oc_agg_message){ 0 };
+}
+
+int oc_agg_read(struct oc_agg_message *msg, const char *data, size_t len,
+		enum oc_agg_format format)
+{
+	xmlNode *root;
+	int flags = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+
+	*msg = (struct oc_agg_message){ 0 };
+	if (!data || !len || len > INT_MAX)
+		return -EINVAL;
+	if (format == OC_AGG_SSL)
+		flags |= XML_PARSE_RECOVER;
+	else if (format != OC_AGG_IKE || len > 65535 || memchr(data, 0, len))
+		return -EINVAL;
+	msg->doc = xmlReadMemory(data, (int)len, NULL, NULL, flags);
+	if (!msg->doc)
+		return -EINVAL;
+	root = xmlDocGetRootElement(msg->doc);
+	if (!root || msg->doc->intSubset || msg->doc->extSubset)
+		goto bad;
+	if (format == OC_AGG_IKE && (!tag(root, "config-auth") ||
+	    !attr(root, "client", "vpn") || !attr(root, "aggregate-auth-version", "2")))
+		goto bad;
+	msg->first = xmlStrEqual(root->name, BAD_CAST "config-auth") ? root->children : root;
+	if (msg->first)
+		return 0;
+bad:
+	oc_agg_release(msg);
+	return -EINVAL;
+}
+
+/* Do not interpret hidden data, second-factor challenges or a password
+ * change as a request for the user's normal password. */
+static int password_form(xmlNode *auth, int *username)
+{
+	xmlNode *n, *form = NULL;
+	int password = 0;
+
+	for (n = auth->children; n; n = n->next) {
+		if (n->type != XML_ELEMENT_NODE || tag(n, "message") || tag(n, "banner"))
+			continue;
+		if (tag(n, "error"))
+			return -EACCES;
+		if (!tag(n, "form") || form)
+			return -EINVAL;
+		form = n;
+	}
+	if (!form || (xmlHasProp(form, BAD_CAST "method") && !attr(form, "method", "POST")))
+		return -EINVAL;
+	for (n = form->children; n; n = n->next) {
+		if (n->type != XML_ELEMENT_NODE)
+			continue;
+		if (!tag(n, "input") || xmlFirstElementChild(n) ||
+		    xmlHasProp(n, BAD_CAST "second-auth"))
+			return -EINVAL;
+		if (attr(n, "type", "text") && attr(n, "name", "username") && !*username)
+			*username = 1;
+		else if (attr(n, "type", "password") && attr(n, "name", "password") && !password)
+			password = 1;
+		else if (!attr(n, "type", "submit"))
+			return -EINVAL;
+	}
+	return password ? 0 : -EINVAL;
+}
+
+static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
+		    struct oc_agg_exchange *next)
+{
+	xmlNode *root = xmlDocGetRootElement(msg->doc);
+	xmlNode *n, *auth = NULL;
+	int cert = 0, marker = 0, opaque = 0;
+	int token = 0, session = 0, capabilities = 0, config = 0;
+	int complete = attr(root, "type", "complete");
+
+	for (n = msg->first; n; n = n->next) {
+		if (n->type != XML_ELEMENT_NODE)
+			continue;
+		if (tag(n, "error"))
+			return -EACCES;
+		if (tag(n, "opaque") && !opaque)
+			opaque = 1;
+		else if (tag(n, "auth") && !auth)
+			auth = n;
+		else if (tag(n, "client-cert-request") && !cert && !xmlFirstElementChild(n))
+			cert = 1;
+		else if (complete && tag(n, "session-id") && !session)
+			session = 1;
+		else if (complete && tag(n, "session-token") && !token)
+			token = 1;
+		else if (complete && tag(n, "capabilities") && !capabilities)
+			capabilities = 1;
+		else if (complete && tag(n, "config") && !config)
+			config = 1;
+		else if (tag(n, "cert-authenticated") && !marker)
+			marker = 1;
+		else
+			return -EINVAL;
+	}
+	if (complete) {
+		if (previous != OC_AGG_PASSWORD || cert || marker || !auth ||
+		    !attr(auth, "id", "success"))
+			return -EINVAL;
+		for (n = auth->children; n; n = n->next)
+			if (n->type == XML_ELEMENT_NODE && !tag(n, "message"))
+				return -EINVAL;
+		/* Do not turn config-bearing completion into a usable session.
+		 * The transport must retain the original bytes for policy processing. */
+		next->event = config ? OC_AGG_CONFIG_REQUIRED : OC_AGG_COMPLETE;
+		return 0;
+	}
+	if (!attr(root, "type", "auth-request"))
+		return -EINVAL;
+	if (previous == OC_AGG_START && cert && !auth && !marker) {
+		next->event = OC_AGG_CERTIFICATE;
+		return 0;
+	}
+	if (previous == OC_AGG_CERTIFICATE && auth && !cert && !attr(auth, "id", "success")) {
+		next->event = OC_AGG_PASSWORD;
+		return password_form(auth, &next->username_requested);
+	}
+	return -EINVAL;
+}
+
+int oc_agg_consume(struct oc_agg_exchange *exchange, const char *data, size_t len)
+{
+	struct oc_agg_message msg;
+	struct oc_agg_exchange next = { 0 };
+	enum oc_agg_event previous = exchange->event;
+	int rc;
+
+	*exchange = (struct oc_agg_exchange){ .event = OC_AGG_STOP };
+	if (previous == OC_AGG_STOP || previous == OC_AGG_COMPLETE ||
+	    previous == OC_AGG_CONFIG_REQUIRED)
+		return -EINVAL;
+	rc = oc_agg_read(&msg, data, len, OC_AGG_IKE);
+	if (rc)
+		return rc;
+	rc = classify(&msg, previous, &next);
+	oc_agg_release(&msg);
+	if (!rc)
+		*exchange = next;
+	return rc;
+}

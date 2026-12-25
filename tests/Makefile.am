@@ -154,7 +154,10 @@ TESTS_ENVIRONMENT = srcdir="$(srcdir)" \
 	EXEEXT=$(EXEEXT) \
 	LSAN_OPTIONS=suppressions=$(srcdir)/suppressions.lsan
 
-C_TESTS = lzstest seqtest buftest
+C_TESTS = lzstest seqtest buftest aggauthtest
+aggauthtest_SOURCES = aggauthtest.c $(top_srcdir)/agg-auth.c
+aggauthtest_CFLAGS = $(LIBXML2_CFLAGS)
+aggauthtest_LDADD = $(LIBXML2_LIBS)
 
 DISTCLEANFILES =
 
