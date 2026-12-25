@@ -349,6 +349,12 @@ fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
 local_id=$3.example
 remote_id=$4.example
+redir_setting=test_redirect
+case "$5" in
+eap-redirect-auth-*)
+	redir_setting=test_redirect_auth
+	if [ "$3" = entry ]; then local_id=server.example; fi ;;
+esac
 eap_identity=
 secret_id=client.example
 send_app_info=no
@@ -381,6 +387,10 @@ eap-keyid-static|eap-keyid-missing|eap-keyid-repeated|eap-query-*)
 		eap-query-*) test_personal_id=yes; remote_eap="eap_id = %any" ;;
 		esac
 	fi ;;
+eap-redirect-auth-static)
+	if [ "$3" = client ]; then
+		cisco_settings="cisco_client = yes"
+	fi ;;
 eap-dn-static|eap-dn-host)
 	if [ "$3" = server ]; then
 		local_id='CN=gateway.example'
@@ -389,8 +399,7 @@ eap-dn-static|eap-dn-host)
 	fi ;;
 eap-cisco-static)
 	group='{201}:*$AnyConnectClient$*'
-	if [ "$3" = client ]; then
-		local_id=$group
+	if [ "$3" = client ]; then		local_id=$group
 		eap_identity="eap_id = client.example"
 		cisco_vid_settings="eap_oc_cisco_delete_reason = yes
   eap_oc_cisco_copyright = yes
@@ -518,7 +527,7 @@ charon {
       tunnel_group = $tunnel_group
       username = example
       $gateway_settings
-      test_redirect = $6
+      $redir_setting = $6
     }
     vici {
       socket = unix:///run/openconnect/charon.vici
@@ -610,6 +619,12 @@ if [ -n "$frontend" ]; then
 	test -n "$entry"
 	test "$entry" != "$dst"
 	cert "$frontend" entry
+	if [ "${mode#eap-redirect-auth-}" != "$mode" ]; then
+		docker exec "$server" cat /etc/swanctl/private/local.pem |
+			docker exec -i "$frontend" sh -c 'cat >/etc/swanctl/private/local.pem'
+		docker exec "$server" cat /etc/swanctl/x509/local.pem |
+			docker exec -i "$frontend" sh -c 'cat >/etc/swanctl/x509/local.pem'
+	fi
 	configure "$frontend" "$entry" "$src" entry client "$dst"
 fi
 configure "$client" "$src" "$entry" client server
@@ -792,6 +807,9 @@ if [ "$static" = 1 ]; then
 		docker exec "$server" grep -F 'received Cisco AnyConnect EAP vendor ID' /tmp/ike.log
 		docker exec "$server" grep -F 'CPRQ((28728))' /tmp/ike.log
 		docker exec "$server" grep -E 'CPRQ\([^)]*VER' /tmp/ike.log ;;
+	eap-redirect-auth-static)
+		docker exec "$client" grep -F 'OC plugin processing EAP request' /tmp/ike.log
+		docker exec "$client" grep -F 'redirected to' /tmp/ike.log ;;
 	eap-personal-static)
 		docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -Fq "received EAP identity" /tmp/ike.log; then exit 1; fi'
@@ -938,6 +956,7 @@ echo "PASS IPsec $mode"
 if [ "${2-}" = --eap ]; then
 	scenario eap-static
 	scenario eap-redirect-static
+	scenario eap-redirect-auth-static
 	scenario eap-app-vip-static
 	scenario eap-vip-static
 	scenario eap-redirect-vip-static

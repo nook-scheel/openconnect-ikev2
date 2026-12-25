@@ -201,11 +201,10 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 }
 
 /* Only the optional third lab node is configured with a redirect target. */
-static bool redirect_init(redirect_provider_t *provider, ike_sa_t *sa,
-			  identification_t **gateway)
+static bool redirect_target(const char *setting, identification_t **gateway)
 {
 	char *ip = lib->settings->get_str(lib->settings,
-			"%s.plugins.eap-oc.test_redirect", NULL, lib->ns);
+			"%s.plugins.eap-oc.%s", NULL, lib->ns, setting);
 	identification_t *target;
 
 	if (!ip || !*ip)
@@ -220,10 +219,16 @@ static bool redirect_init(redirect_provider_t *provider, ike_sa_t *sa,
 	return TRUE;
 }
 
+static bool redirect_init(redirect_provider_t *provider, ike_sa_t *sa,
+			  identification_t **gateway)
+{
+	return redirect_target("test_redirect", gateway);
+}
+
 static bool redirect_auth(redirect_provider_t *provider, ike_sa_t *sa,
 			  identification_t **gateway)
 {
-	return FALSE;
+	return redirect_target("test_redirect_auth", gateway);
 }
 
 static bool register_redirect(plugin_t *plugin, plugin_feature_t *feature,
