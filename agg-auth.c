@@ -72,7 +72,8 @@ static int password_form(xmlNode *auth, int *username)
 			return -EINVAL;
 		form = n;
 	}
-	if (!form || (xmlHasProp(form, BAD_CAST "method") && !attr(form, "method", "POST")))
+	if (!form || xmlHasProp(form, BAD_CAST "action") ||
+	    (xmlHasProp(form, BAD_CAST "method") && !attr(form, "method", "POST")))
 		return -EINVAL;
 	for (n = form->children; n; n = n->next) {
 		if (n->type != XML_ELEMENT_NODE)
@@ -113,7 +114,7 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 			continue;
 		if (tag(n, "error"))
 			return -EACCES;
-		if (tag(n, "opaque") && !opaque)
+		if (tag(n, "opaque") && !opaque && (complete || (!n->properties && !n->children)))
 			opaque = 1;
 		else if (tag(n, "auth") && !auth)
 			auth = n;
@@ -150,7 +151,7 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 		next->event = OC_AGG_CERTIFICATE;
 		return 0;
 	}
-	if (previous == OC_AGG_CERTIFICATE && auth && !cert && !attr(auth, "id", "success")) {
+	if (previous == OC_AGG_CERTIFICATE && auth && !cert && attr(auth, "id", "login")) {
 		next->event = OC_AGG_PASSWORD;
 		return password_form(auth, &next->username_requested);
 	}

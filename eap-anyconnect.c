@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 #include <config.h>
 #include <errno.h>
+#include <libxml/chvalid.h>
 #include <string.h>
 #include "eap-anyconnect.h"
 
@@ -42,30 +43,33 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 	return 0;
 }
 
+/* libcharon supplies the four-byte generic IKE payload header. */
+#define XML_OFFSET 16
+static void xml_header(uint8_t *out, uint8_t id, size_t total)
+{
+	size_t len = total - XML_OFFSET;
+	const uint8_t header[XML_OFFSET] = {
+		OC_EAP_RESPONSE, id, total >> 8, total & 255, 254,
+		OC_AC_PEN >> 16, (OC_AC_PEN >> 8) & 255, OC_AC_PEN & 255,
+		OC_AC_METHOD >> 24, (OC_AC_METHOD >> 16) & 255,
+		(OC_AC_METHOD >> 8) & 255, OC_AC_METHOD & 255,
+		0, 0, len >> 8, len & 255
+	};
+	memcpy(out, header, sizeof(header));
+}
+
 static int init_frame(uint8_t id, uint8_t *out, size_t capacity)
 {
 	static const char xml[] =
 		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
 		"<version who=\"vpn\">OpenConnect</version></config-auth>";
-	const size_t size = sizeof(xml) - 1;
-	uint8_t tlv[4 + sizeof(xml) - 1] = { 0, 0, size >> 8, size & 255 };
-	uint8_t payload[16 + sizeof(tlv)];
-	struct oc_eap_packet request = {
-		.code = OC_EAP_REQUEST, .type = 254, .vendor = OC_AC_PEN,
-		.method = OC_AC_METHOD,
-	};
-	int len;
+	const size_t total = XML_OFFSET + sizeof(xml) - 1;
 
-	request.id = id;
-	memcpy(tlv + 4, xml, size);
-	len = oc_ike_eap_reply(&request, tlv, sizeof(tlv), payload, sizeof(payload));
-	if (len < 0)
-		return len;
-	/* libcharon supplies its own generic payload header. */
-	if (capacity < (size_t)len - 4)
+	if (capacity < total)
 		return -ENOSPC;
-	memcpy(out, payload + 4, len - 4);
-	return len - 4;
+	xml_header(out, id, total);
+	memcpy(out + XML_OFFSET, xml, sizeof(xml) - 1);
+	return (int)total;
 }
 
 int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
@@ -110,5 +114,86 @@ int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 	out[3] = total;
 	append_field(out + len, 3, bundle, bundle_len);
 	append_field(out + len + 4 + bundle_len, 1, proof, proof_len);
+	return (int)total;
+}
+
+/* Two passes so an invalid string or short buffer never leaves a partial
+ * credential in the output. Inputs must be stable and separate from out. */
+static int escaped_text(const uint8_t *data, size_t len, uint8_t *out)
+{
+	size_t i = 0, pos = 0;
+
+	if (!data || !len || len > UINT16_MAX)
+		return -EINVAL;
+	while (i < len) {
+		int width = len - i > 4 ? 4 : (int)(len - i);
+		int cp = xmlGetUTF8Char(data + i, &width);
+		const char *entity = NULL;
+		size_t count;
+
+		if (cp < 0 || !xmlIsChar(cp) || width <= 0 || (size_t)width > len - i ||
+		    (width == 2 && cp < 128) || (width == 3 && cp < 2048) ||
+		    (width == 4 && cp < 65536))
+			return -EINVAL;
+		switch (cp) {
+		case '&': entity = "&amp;"; break;
+		case '<': entity = "&lt;"; break;
+		case '>': entity = "&gt;"; break;
+		case '\r': entity = "&#13;"; break;
+		}
+		count = entity ? strlen(entity) : (size_t)width;
+		if (out)
+			memcpy(out + pos, entity ? (const uint8_t *)entity : data + i, count);
+		pos += count;
+		i += width;
+	}
+	return (int)pos;
+}
+
+int oc_eap_ac_login(const struct oc_eap_ac *state,
+		    const uint8_t *user, size_t user_len,
+		    const uint8_t *password, size_t password_len,
+		    uint8_t *out, size_t capacity)
+{
+	static const char start[] =
+		"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version><auth>";
+	static const char username[] = "<username>", enduser[] = "</username>";
+	static const char pass[] = "<password>", end[] = "</password></auth></config-auth>";
+	size_t total = XML_OFFSET + sizeof(start) + sizeof(pass) + sizeof(end) - 3;
+	int u = 0, p;
+	uint8_t *dest;
+
+	if (!state || state->agg.event != OC_AGG_PASSWORD || !out)
+		return -EINVAL;
+	if (state->agg.username_requested) {
+		u = escaped_text(user, user_len, NULL);
+		if (u < 0)
+			return u;
+		total += sizeof(username) + sizeof(enduser) - 2 + u;
+	} else if (user || user_len)
+		return -EINVAL;
+	p = escaped_text(password, password_len, NULL);
+	if (p < 0)
+		return p;
+	total += p;
+	if (total > UINT16_MAX - 4 || total > capacity)
+		return -ENOSPC;
+	xml_header(out, state->id, total);
+	dest = out + XML_OFFSET;
+	memcpy(dest, start, sizeof(start) - 1);
+	dest += sizeof(start) - 1;
+	if (u) {
+		memcpy(dest, username, sizeof(username) - 1);
+		dest += sizeof(username) - 1;
+		escaped_text(user, user_len, dest);
+		dest += u;
+		memcpy(dest, enduser, sizeof(enduser) - 1);
+		dest += sizeof(enduser) - 1;
+	}
+	memcpy(dest, pass, sizeof(pass) - 1);
+	dest += sizeof(pass) - 1;
+	escaped_text(password, password_len, dest);
+	memcpy(dest + p, end, sizeof(end) - 1);
 	return (int)total;
 }

@@ -30,6 +30,9 @@ int main(void)
 	struct oc_agg_exchange x = { 0 }, y = { 0 };
 	static const char *invalid[] = {
 		CERT, DONE, REQUEST(FORM(USER)), REQUEST(FORM(PASSWORD PASSWORD)),
+		REQUEST("<auth id='change-password'><form>" PASSWORD "</form></auth>"),
+		REQUEST("<auth id='login'><form action='/other'>" PASSWORD "</form></auth>"),
+		REQUEST("<opaque>state</opaque>" FORM(PASSWORD)),
 		REQUEST(FORM(USER USER PASSWORD)), REQUEST(FORM(PASSWORD) FORM(PASSWORD)),
 		REQUEST(FORM("<input type='password' name='new_password'/>")),
 		REQUEST(FORM("<input type='password' name='password' second-auth='1'/>")),

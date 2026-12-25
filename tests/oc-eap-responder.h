@@ -88,6 +88,23 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	    reply.id != get_id(method) || reply.code != OC_EAP_RESPONSE || reply.type != 254 ||
 	    reply.vendor != 9 || reply.method != 0x44425250 || reply.len < 5)
 		return FAILED;
+	if (reply.id == 43) {
+		static const char expected[] =
+			"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
+			"<version who=\"vpn\">OpenConnect</version><auth>"
+			"<password>fixture&amp;&lt;42&gt;</password></auth></config-auth>";
+		if (reply.len != 4 + sizeof(expected) - 1 || reply.data[0] || reply.data[1] ||
+		    reply.data[2] * 256U + reply.data[3] != reply.len - 4 ||
+		    memcmp(reply.data + 4, expected, sizeof(expected) - 1)) {
+			DBG1(DBG_IKE, "Test peer rejected login fixture");
+			return FAILED;
+		}
+		DBG1(DBG_IKE, "Test peer verified login fixture");
+		set_id(method, 44);
+		return send_fixture(method, out,
+			"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
+			"<auth id='success'/><config/></config-auth>");
+	}
 	if (reply.id == 42) {
 		if (!verify_response((struct method *)method, &reply)) {
 			DBG1(DBG_IKE, "Test peer rejected certificate proof");

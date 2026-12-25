@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Experimental strongSwan adapter. Lab proof only. No passwords. */
+/* Experimental strongSwan adapter. Isolated lab credentials only. */
 #include <daemon.h>
 #include <sa/eap/eap_method.h>
 #include <encoding/payloads/eap_payload.h>
@@ -17,6 +17,7 @@ struct method {
 	struct ikev2_bundle bundle;
 	identification_t *server;
 	uint32_t sa_id;
+	bool proof_sent;
 #endif
 	uint8_t id;
 };
@@ -340,14 +341,81 @@ static status_t certificate_response(struct method *m, eap_payload_t **out)
 	if (len <= 0)
 		goto done;
 	*out = eap_payload_create_data(chunk_create(wire, len));
-	if (*out)
+	if (*out) {
+		m->proof_sent = TRUE;
 		result = NEED_MORE;
+	}
 done:
 	key->destroy(key);
 	chunk_clear(&m->signed_octets);
 	chunk_clear(&signature);
 	free(wire);
 	return result;
+}
+
+/* A normal get_shared lookup can also return a wildcard or a key matching
+ * just one identity. Require a unique exact pair for the lab exchange. */
+static shared_key_t *login_key(identification_t *client, identification_t *server)
+{
+	shared_key_t *key, *found = NULL;
+	id_match_t local, remote;
+	enumerator_t *keys = lib->credmgr->create_shared_enumerator(lib->credmgr,
+						SHARED_EAP, client, server);
+
+	if (!keys)
+		return NULL;
+	while (keys->enumerate(keys, &key, &local, &remote)) {
+		if (local != ID_MATCH_PERFECT || remote != ID_MATCH_PERFECT)
+			continue;
+		if (found) {
+			found->destroy(found);
+			found = NULL;
+			break;
+		}
+		found = key->get_ref(key);
+	}
+	keys->destroy(keys);
+	return found;
+}
+
+static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **out)
+{
+	identification_t *client = sa->get_my_id(sa);
+	shared_key_t *key;
+	chunk_t user = chunk_empty, password, wire;
+	int len;
+
+	if (!m->proof_sent || !client || !authenticated_server(sa, m->server) ||
+	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_login", FALSE, lib->ns)) {
+		DBG1(DBG_IKE, "OpenConnect stopped at password form");
+		return FAILED;
+	}
+	m->proof_sent = FALSE;
+	if (m->exchange.agg.username_requested) {
+		char *name = lib->settings->get_str(lib->settings,
+					"%s.plugins.eap-oc.username", NULL, lib->ns);
+		if (!name || !*name)
+			return FAILED;
+		user = chunk_create((uint8_t *)name, strlen(name));
+	}
+	key = login_key(client, m->server);
+	if (!key) {
+		DBG1(DBG_IKE, "OpenConnect requires a unique EAP key for both identities");
+		return FAILED;
+	}
+	password = key->get_key(key);
+	wire = chunk_alloc(UINT16_MAX);
+	if (!wire.ptr) {
+		key->destroy(key);
+		return FAILED;
+	}
+	len = oc_eap_ac_login(&m->exchange, user.ptr, user.len, password.ptr,
+			      password.len, wire.ptr, wire.len);
+	key->destroy(key);
+	if (len > 0)
+		*out = eap_payload_create_data(chunk_create(wire.ptr, len));
+	chunk_clear(&wire);
+	return *out ? NEED_MORE : FAILED;
 }
 
 static status_t initiate(eap_method_t *method, eap_payload_t **out)
@@ -379,7 +447,9 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event != OC_AGG_HELLO) {
 		if (m->exchange.agg.event == OC_AGG_PASSWORD)
-			DBG1(DBG_IKE, "OpenConnect stopped at password form");
+			return login_response(m, sa, out);
+		if (m->exchange.agg.event == OC_AGG_CONFIG_REQUIRED)
+			DBG1(DBG_IKE, "OpenConnect stopped at unprocessed configuration");
 		if (m->exchange.agg.event == OC_AGG_CERTIFICATE) {
 			DBG1(DBG_IKE, "OpenConnect received certificate challenge");
 			m->leaf = select_leaf(sa, &m->filter);

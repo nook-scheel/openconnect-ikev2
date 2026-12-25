@@ -153,7 +153,7 @@ if [ "$1" != eap-filter ]; then leaf matching 'VPN Users'; fi
 if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
 case "$mode" in
-eap|eap-redirect|eap-gateway|eap-wrong-key)
+eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*)
 	docker exec "$client" cat /etc/swanctl/x509/matching.pem |
 		docker exec -i "$server" sh -ec 'cat >/tmp/expected.pem
 		openssl crl2pkcs7 -nocrl -certfile /tmp/expected.pem -outform DER -out /tmp/expected.p7b'
@@ -169,6 +169,13 @@ mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
 proof_setting=
+login_setting=
+if [ "$3" = client ]; then
+	case "$5" in
+	eap-login-off) ;;
+	eap|eap-gateway|eap-redirect|eap-login*) login_setting="lab_login = yes" ;;
+	esac
+fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
 local_auth=pubkey
 remote_auth=pubkey
@@ -212,6 +219,7 @@ charon {
     eap-oc {
       profile = DC
       $proof_setting
+      $login_setting
       $gateway_settings
       test_redirect = $6
     }
@@ -249,6 +257,33 @@ connections {
   }
 }
 CONF
+if [ "$3" = client ] && { [ -n "$login_setting" ] || [ "$5" = eap-login-off ]; } && [ "$5" != eap-login-missing ]; then
+	remote=server.example
+	value=0x66697874757265263c34323e
+	if [ "$5" = eap-login-other ]; then remote=other.example; fi
+	if [ "$5" = eap-login-bad ]; then value=0x6661696c; fi
+	chmod 600 /etc/swanctl/swanctl.conf
+	cat >>/etc/swanctl/swanctl.conf <<CONF
+secrets {
+  eap-lab {
+    id-1 = client.example
+    id-2 = $remote
+    secret = $value
+  }
+}
+CONF
+	if [ "$5" = eap-login-ambiguous ]; then
+		cat >>/etc/swanctl/swanctl.conf <<CONF
+secrets {
+  eap-second {
+    id-1 = client.example
+    id-2 = server.example
+    secret = 0x74657374
+  }
+}
+CONF
+	fi
+fi
 PEER
 	docker exec -d "$1" sh -c 'exec stdbuf -oL /usr/lib/ipsec/charon >/tmp/ike.log 2>&1'
 	docker exec "$1" sh -ec '
@@ -279,6 +314,7 @@ empty_sad() {
 if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
+		docker exec "$node" sh -ec 'if grep -Eiq "fixture(&|26)|66697874757265|<password>" /tmp/ike.log; then exit 1; fi'
 		docker exec "$node" grep -E 'OC plugin|OpenConnect|authentication of|signal|failed' /tmp/ike.log
 		empty_sad "$node"
 		result=$(sas "$node")
@@ -311,10 +347,18 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 	case "$mode" in
 	eap|eap-redirect|eap-gateway)
 		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
+		docker exec "$server" grep -F 'Test peer verified login fixture' /tmp/ike.log
+		expected='OpenConnect stopped at unprocessed configuration' ;;
+	eap-login-off)
 		expected='OpenConnect stopped at password form' ;;
+	eap-login-missing|eap-login-other|eap-login-ambiguous)
+		expected='OpenConnect requires a unique EAP key for both identities' ;;
+	eap-login-bad)
+		docker exec "$server" grep -F 'Test peer rejected login fixture' /tmp/ike.log
+		expected='OpenConnect received certificate challenge' ;;
 	eap-wrong-key)
 		docker exec "$server" grep -F 'Test peer rejected certificate proof' /tmp/ike.log
-		if docker exec "$client" grep -q 'stopped at password form' /tmp/ike.log; then exit 1; fi
+		if docker exec "$client" grep -Eq 'stopped at (password form|unprocessed configuration)' /tmp/ike.log; then exit 1; fi
 		expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
 	eap-default) expected='OpenConnect certificate proof unavailable' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
@@ -323,9 +367,13 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 	*) exit 1 ;;
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
-	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ] && [ "$mode" != eap-gateway ] && [ "$mode" != eap-wrong-key ]; then
+	case "$mode" in
+	eap-login-off|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
+		docker exec "$server" sh -ec 'if grep -q "login fixture" /tmp/ike.log; then exit 1; fi' ;;
+	eap-default|eap-ambiguous|eap-filter|eap-nokey)
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
-	fi
+		;;
+	esac
 	echo "PASS $mode certificate challenge"
 	exit 0
 fi
@@ -412,6 +460,11 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-filter
 	scenario eap-host
 	scenario eap-ambiguous
+	scenario eap-login-off
+	scenario eap-login-ambiguous
+	scenario eap-login-missing
+	scenario eap-login-other
+	scenario eap-login-bad
 	scenario eap-default
 	scenario eap-wrong-key
 	scenario eap-nokey

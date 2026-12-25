@@ -24,4 +24,10 @@ int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 			  const uint8_t *bundle, size_t bundle_len,
 			  const uint8_t *proof, size_t proof_len,
 			  uint8_t *out, size_t capacity);
+/* Raw EAP response. Inputs are separate, immutable UTF-8 byte strings.
+ * Omit user unless requested. Caller clears the resulting sensitive buffer. */
+int oc_eap_ac_login(const struct oc_eap_ac *state,
+		    const uint8_t *user, size_t user_len,
+		    const uint8_t *password, size_t password_len,
+		    uint8_t *out, size_t capacity);
 #endif

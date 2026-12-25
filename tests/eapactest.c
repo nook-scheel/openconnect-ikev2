@@ -41,6 +41,48 @@ static int rejected(const uint8_t *buf, size_t len)
 	return 0;
 }
 
+static int login_test(struct oc_eap_ac s)
+{
+	static const uint8_t user[] = "тест<&";
+	static const uint8_t pass[] = "a>\r&<😺";
+	static const char expected[] =
+		"<auth><username>тест&lt;&amp;</username>"
+		"<password>a&gt;&#13;&amp;&lt;😺</password></auth></config-auth>";
+	static const uint8_t invalid[][4] = {
+		{0}, {1}, {0xc0, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80},
+		{0xf0, 0x90, 0x80, 'a'}, {0xef, 0xbf, 0xbe, 'b'}, {'a', 0, 'b', 'c'}
+	};
+	uint8_t buf[512], untouched[512];
+	struct oc_eap_packet reply;
+	size_t u = sizeof(user) - 1, p = sizeof(pass) - 1;
+	int n;
+
+	n = oc_eap_ac_login(&s, user, u, pass, p, buf, sizeof(buf));
+	CHECK(n > (int)sizeof(expected) && !oc_eap_read(&reply, buf, n));
+	CHECK(reply.id == s.id && reply.code == OC_EAP_RESPONSE && reply.type == 254);
+	CHECK(reply.vendor == OC_AC_PEN && reply.method == OC_AC_METHOD);
+	CHECK(reply.len > 4 && !reply.data[0] && !reply.data[1] &&
+	      reply.data[2] * 256U + reply.data[3] == reply.len - 4);
+	CHECK(!memcmp(buf + n - (sizeof(expected) - 1), expected, sizeof(expected) - 1));
+	memset(buf, 0xa5, sizeof(buf));
+	memcpy(untouched, buf, sizeof(buf));
+	CHECK(oc_eap_ac_login(&s, user, u, pass, p, buf, n - 1) == -ENOSPC);
+	CHECK(oc_eap_ac_login(&s, user, u, NULL, 0, buf, sizeof(buf)) == -EINVAL);
+	CHECK(oc_eap_ac_login(&s, NULL, 0, pass, p, buf, sizeof(buf)) == -EINVAL);
+	CHECK(oc_eap_ac_login(&s, user, SIZE_MAX, pass, p, buf, sizeof(buf)) == -EINVAL);
+	CHECK(oc_eap_ac_login(&s, user, u, pass, p - 1, buf, sizeof(buf)) == -EINVAL);
+	for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); i++)
+		CHECK(oc_eap_ac_login(&s, user, u, invalid[i], 4, buf, sizeof(buf)) == -EINVAL);
+	CHECK(!memcmp(buf, untouched, sizeof(buf)));
+	CHECK(oc_eap_ac_login(&s, user, u, pass, p, buf, n) == n);
+	s.agg.username_requested = 0;
+	CHECK(oc_eap_ac_login(&s, user, u, pass, p, buf, sizeof(buf)) == -EINVAL);
+	CHECK(oc_eap_ac_login(&s, NULL, 0, pass, p, buf, sizeof(buf)) > 0);
+	s.agg.event = OC_AGG_CERTIFICATE;
+	CHECK(oc_eap_ac_login(&s, NULL, 0, pass, p, buf, sizeof(buf)) == -EINVAL);
+	return 0;
+}
+
 int main(void)
 {
 	struct oc_eap_ac s = { 0 }, stale;
@@ -89,6 +131,7 @@ int main(void)
 	n = packet(buf, 7, FORM);
 	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_PASSWORD);
 	CHECK(s.agg.username_requested);
+	CHECK(!login_test(s));
 	stale = s;
 	CHECK(oc_eap_ac_request(&stale, failure, sizeof(failure)) == -EACCES);
 	CHECK(stale.agg.event == OC_AGG_STOP && !stale.agg.username_requested);
