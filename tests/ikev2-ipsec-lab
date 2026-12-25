@@ -230,6 +230,17 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
 PEER
 }
 cert "$server" server
+case "$mode" in
+eap-dn-*)
+	docker exec -i "$server" sh -es <<'PEER'
+	umask 077
+	openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+		-subj "/CN=gateway.example" -addext "subjectAltName=DNS:server.example" \
+		-addext basicConstraints=critical,CA:FALSE \
+		-keyout /etc/swanctl/private/local.pem -out /etc/swanctl/x509/local.pem 2>/tmp/gen-dn.log
+PEER
+	;;
+esac
 if [ "$image" != oc-ike6-dev:local ]; then cert "$client" client "$forward4"; fi
 pin() {
 	docker exec "$1" cat /etc/swanctl/x509/local.pem |
@@ -252,7 +263,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 umask 077
 mkdir /etc/openconnect
 host=server.example
-case "$1" in eap-host|eap-query-host) host=other.example ;; esac
+case "$1" in eap-host|eap-query-host|eap-dn-host) host=other.example ;; esac
 options=
 entry_options=
 case "$1" in
@@ -369,6 +380,12 @@ eap-keyid-static|eap-keyid-missing|eap-keyid-repeated|eap-query-*)
 		eap-query-local) test_personal_id=yes ;;
 		eap-query-*) test_personal_id=yes; remote_eap="eap_id = %any" ;;
 		esac
+	fi ;;
+eap-dn-static|eap-dn-host)
+	if [ "$3" = server ]; then
+		local_id='CN=gateway.example'
+	else
+		remote_id='CN=gateway.example'
 	fi ;;
 eap-cisco-static)
 	group='{201}:*$AnyConnectClient$*'
@@ -672,7 +689,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	eap-gateway)
 		docker exec "$client" grep -F 'OpenConnect verified gateway traffic selectors' /tmp/ike.log ;;
 	esac
-	if [ "$mode" = eap-host ]; then
+	if [ "$mode" = eap-host ] || [ "$mode" = eap-dn-host ]; then
 		docker exec "$client" grep -F 'OpenConnect profile does not match IKE server identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
 		echo 'PASS profile mismatch before init'
@@ -954,6 +971,8 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-query-host
 	scenario eap-keyid-static
 	scenario eap-cisco-static
+	scenario eap-dn-static
+	scenario eap-dn-host
 	scenario eap-keyid-missing
 	scenario eap-keyid-repeated
 	scenario eap-id-static

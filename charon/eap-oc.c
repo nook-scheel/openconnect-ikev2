@@ -432,6 +432,33 @@ static bool authenticated_server(ike_sa_t *sa, identification_t *server)
 	return ok;
 }
 
+/* The IKE identity of the gateway may be a DN while the profile names an
+ * FQDN. Accept that pair only when the authenticated server certificate
+ * carries the profile host in its subjectAltName list. */
+static bool cert_covers_host(ike_sa_t *sa, identification_t *server,
+			     const char *host)
+{
+	enumerator_t *rounds = sa->create_auth_cfg_enumerator(sa, FALSE);
+	identification_t *fqdn = identification_create_from_string((char *)host);
+	auth_cfg_t *cfg;
+	bool ok = FALSE;
+
+	while (rounds->enumerate(rounds, &cfg)) {
+		identification_t *id = cfg->get(cfg, AUTH_RULE_IDENTITY);
+		certificate_t *cert = cfg->get(cfg, AUTH_RULE_SUBJECT_CERT);
+
+		if (id && server->equals(server, id) && cert &&
+		    (uintptr_t)cfg->get(cfg, AUTH_RULE_AUTH_CLASS) == AUTH_CLASS_PUBKEY &&
+		    cert->has_subject(cert, fqdn) == ID_MATCH_PERFECT) {
+			ok = TRUE;
+			break;
+		}
+	}
+	rounds->destroy(rounds);
+	fqdn->destroy(fqdn);
+	return ok;
+}
+
 /* Bind the local profile once, before replying to hello. Never derive the
  * profile name or the server identity from the EAP challenge. */
 static bool bind_profile(struct method *m, ike_sa_t *sa)
@@ -443,7 +470,8 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	chunk_t fqdn;
 	bool match;
 
-	if (!server || server->get_type(server) != ID_FQDN ||
+	if (!server || (server->get_type(server) != ID_FQDN &&
+			server->get_type(server) != ID_DER_ASN1_DN) ||
 	    !authenticated_server(sa, server)) {
 		DBG1(DBG_IKE, "OpenConnect requires authenticated IKE server identity");
 		return FALSE;
@@ -460,9 +488,13 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 		return FALSE;
 	}
 	timeval_add_ms(&m->deadline, info.auth_seconds * 1000);
-	fqdn = server->get_encoding(server);
-	match = fqdn.len && strlen(host) == fqdn.len && !memchr(fqdn.ptr, 0, fqdn.len) &&
-		!strncasecmp(host, (char *)fqdn.ptr, fqdn.len);
+	if (server->get_type(server) == ID_FQDN) {
+		fqdn = server->get_encoding(server);
+		match = fqdn.len && strlen(host) == fqdn.len && !memchr(fqdn.ptr, 0, fqdn.len) &&
+			!strncasecmp(host, (char *)fqdn.ptr, fqdn.len);
+	} else {
+		match = cert_covers_host(sa, server, host);
+	}
 	free(host);
 	if (!match) {
 		DBG1(DBG_IKE, "OpenConnect profile does not match IKE server identity");
