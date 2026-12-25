@@ -94,7 +94,8 @@ setup_git() {
 		git init -q -b main --template= sample
 		cd sample
 		printf "isolated IPsec test\n" >README
-		git add README
+		dd if=/dev/urandom of=sample.bin bs=65536 count=4 status=none
+		git add README sample.bin
 		git -c user.name=Lab -c user.email=lab@example.invalid commit -qm fixture'
 	docker exec -i "$server" sh -ec 'cat >/tmp/sshd_config; /usr/bin/sshd -t -f /tmp/sshd_config' <<'CONF'
 ListenAddress 192.0.2.10:22
@@ -116,10 +117,13 @@ clone_fixture() {
 	expected=$(docker exec "$server" runuser -u git -- git -C /home/git/sample rev-parse HEAD)
 	docker exec "$allowed" sh -ec '
 		export GIT_SSH_COMMAND="ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/known_hosts -o BatchMode=yes -o IdentitiesOnly=yes -i /tmp/client"
-		timeout 12 git clone -q --template= git@192.0.2.10:/home/git/sample /tmp/checkout
-		test "$(git -C /tmp/checkout rev-parse HEAD)" = "$1"
-		test "$(cat /tmp/checkout/README)" = "isolated IPsec test"
-		git -C /tmp/checkout fsck --full' sh "$expected" ||
+		checkout=$(mktemp -d)
+		timeout 12 git clone -q --template= git@192.0.2.10:/home/git/sample "$checkout"
+		test "$(git -C "$checkout" rev-parse HEAD)" = "$1"
+		test "$(cat "$checkout/README")" = "isolated IPsec test"
+		test "$(wc -c <"$checkout/sample.bin")" -eq 262144
+		git -C "$checkout" diff --quiet HEAD
+		git -C "$checkout" fsck --full' sh "$expected" ||
 		{ docker exec "$server" tail -8 /tmp/ssh.log; return 1; }
 	docker exec "$server" grep -Fq "Accepted publickey for git from $origin " /tmp/ssh.log
 	echo 'verified Git clone over SSH, source address, commit and checkout'
@@ -372,6 +376,10 @@ eap-gateway-tcp-*)
 	else
 		local_ts=$endpoints
 		remote_ts=$7/32[6]
+		case "$5" in
+		eap-gateway-tcp-subset-static) local_ts="192.0.2.10/32[6/443]" ;;
+		eap-gateway-tcp-source-static) remote_ts=$7/32[6/50000] ;;
+		esac
 	fi ;;
 esac
 vip_setting=
@@ -500,12 +508,24 @@ empty_sad() {
 	count=$(docker exec "$1" ip xfrm state count)
 	printf '%s\n' "$count" | grep -Eq 'SAD count 0$'
 }
-if [ "$mode" = eap-redirect-denied ]; then
-	if oc negotiate oc-host oc-data; then exit 1; fi
+case "$mode" in
+eap-redirect-denied|eap-gateway-tcp-subset-static|eap-gateway-tcp-source-static)
+	if output=$(oc negotiate oc-host oc-data 2>&1); then
+		sas "$client"
+		oc release oc-host
+		exit 1
+	fi
 	docker exec "$server" grep -F 'Test peer verified static completion ACK' /tmp/ike.log
-	docker exec "$server" grep -F 'traffic selectors' /tmp/ike.log | grep -F 'unacceptable'
+	if [ "$mode" = eap-redirect-denied ]; then
+		docker exec "$server" grep -F 'traffic selectors' /tmp/ike.log | grep -F 'unacceptable'
+	else
+		printf '%s\n' "$output" | grep -F 'Negotiated IPsec selectors do not cover the configured gateway services.'
+		docker exec "$client" grep -F 'OpenConnect rejected incomplete gateway selectors' /tmp/ike.log
+		docker exec "$client" sh -ec 'if grep -q "CHILD_SA .* established" /tmp/ike.log; then exit 1; fi'
+	fi
 	docker exec "$client" grep -F 'closing IKE_SA due CHILD_SA setup failure' /tmp/ike.log
 	for node in "$client" "$server" "$frontend"; do
+		[ -n "$node" ] || continue
 		for i in $(seq 1 50); do
 			result=$(sas "$node")
 			[ -n "$result" ] || break
@@ -514,9 +534,9 @@ if [ "$mode" = eap-redirect-denied ]; then
 		test -z "$result"
 		empty_sad "$node"
 	done
-	echo 'PASS rejected redirected selector and removed IKE SA'
-	exit 0
-fi
+	echo "PASS $mode rejected selectors and removed IKE SA"
+	exit 0 ;;
+esac
 if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
@@ -624,12 +644,56 @@ if [ "$static" = 1 ]; then
 	fi
 	if [ "$routed" = 1 ]; then
 		docker exec "$client" grep -F 'OpenConnect verified gateway traffic selectors' /tmp/ike.log
+		docker exec "$client" grep -F 'OpenConnect verified negotiated gateway selectors' /tmp/ike.log
 	fi
 fi
 for node in "$client" "$server"; do
 	count=$(docker exec "$node" ip xfrm state count)
 	printf '%s\n' "$count" | grep -Eq 'SAD count 2$'
 done
+verify_services() {
+	printf '%s\n' "$1" | grep -Fq "$origin/32[6]"
+	printf '%s\n' "$1" | awk '/^ +(local|remote) +[0-9]/ { n += NF - 1 } END { exit n != 4 }'
+	for service in '192.0.2.10/32[6/22]' '192.0.2.10/32[6/443]' '198.51.100.11/32[6/443]'; do
+		printf '%s\n' "$1" | grep -Fq "$service"
+	done
+	for direction in in out; do
+		printf '%s\n' "$1" | grep -Eq "^ +$direction +.* +[1-9][0-9]+ packets"
+	done
+}
+# The active child ID must change while its IKE parent and selectors
+# stay intact. Wait for old inbound SAs to expire before checking counts.
+rekey_services() (
+	initiator=$1
+	snapshot=$(sas "$client")
+	parent=$(printf '%s\n' "$snapshot" | awk '/^oc-host: .*ESTABLISHED/ {sub(/,$/, "", $2); print $2}')
+	old=$(printf '%s\n' "$snapshot" | awk '/oc-data: .*INSTALLED/ {sub(/,$/, "", $2); print $2}')
+	test -n "$parent" && test -n "$old"
+	before=$(docker exec "$client" grep -c 'verified negotiated gateway selectors' /tmp/ike.log)
+	docker exec "$initiator" swanctl --rekey --child oc-data --uri unix:///run/openconnect/charon.vici
+	for i in $(seq 1 80); do
+		snapshot=$(sas "$client")
+		new=$(printf '%s\n' "$snapshot" | awk '/oc-data: .*INSTALLED/ {sub(/,$/, "", $2); print $2}')
+		if [ -n "$new" ] && [ "$new" != "$old" ] &&
+		   docker exec "$client" ip xfrm state count | grep -Eq 'SAD count 2$' &&
+		   docker exec "$server" ip xfrm state count | grep -Eq 'SAD count 2$'; then
+			break
+		fi
+		sleep .15
+	done
+	test -n "$new" && test "$new" != "$old"
+	test "$parent" = "$(printf '%s\n' "$snapshot" | awk '/^oc-host: .*ESTABLISHED/ {sub(/,$/, "", $2); print $2}')"
+	test "$(docker exec "$client" grep -c 'verified negotiated gateway selectors' /tmp/ike.log)" -gt "$before"
+	clone_fixture
+	tcp_service 192.0.2.10 443
+	tcp_service 198.51.100.11 443
+	for node in "$client" "$server"; do
+		docker exec "$node" ip xfrm state count | grep -Eq 'SAD count 2$'
+		stats=$(sas "$node")
+		verify_services "$stats"
+	done
+	echo "verified $2 CHILD SA rekey $old to $new under IKE $parent"
+)
 expect_drop() {
 	rc=0
 	docker exec "$1" ping -n -c 1 -W 1 "$dst" || rc=$?
@@ -660,14 +724,7 @@ for node in "$client" "$server"; do
 	printf '%s\n' "$stats" | grep -q 'oc-host: .*ESTABLISHED, IKEv2'
 	printf '%s\n' "$stats" | grep -q 'oc-data: .*INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128'
 	if [ "$mode" = eap-gateway-tcp-static ]; then
-		printf '%s\n' "$stats" | grep -Fq "$origin/32[6]"
-		printf '%s\n' "$stats" | awk '/^ +(local|remote) +[0-9]/ { n += NF - 1 } END { exit n != 4 }'
-		for service in '192.0.2.10/32[6/22]' '192.0.2.10/32[6/443]' '198.51.100.11/32[6/443]'; do
-			printf '%s\n' "$stats" | grep -Fq "$service"
-		done
-		for direction in in out; do
-			printf '%s\n' "$stats" | grep -Eq "^ +$direction +.* +[1-9][0-9]+ packets"
-		done
+		verify_services "$stats"
 		continue
 	fi
 	if [ "$routed" = 1 ] || [ -n "$vip" ]; then
@@ -681,6 +738,10 @@ for node in "$client" "$server"; do
 		printf '%s\n' "$stats" | grep -Eq "^ +$direction +.* +3 packets"
 	done
 done
+if [ "$mode" = eap-gateway-tcp-static ]; then
+	rekey_services "$client" client
+	rekey_services "$server" server
+fi
 oc release oc-host
 if [ -n "$vip" ]; then
 	for i in $(seq 1 50); do
@@ -712,6 +773,8 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-pushed
 	scenario eap-gateway-static
 	scenario eap-gateway-tcp-static
+	scenario eap-gateway-tcp-subset-static
+	scenario eap-gateway-tcp-source-static
 	scenario eap-gateway-tcp-extra
 	scenario eap-gateway-tcp-missing
 	scenario eap-gateway-tcp-wrong

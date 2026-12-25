@@ -27,6 +27,9 @@ static void negotiation_hint(void *user, char *event, vici_res_t *msg)
 		 !strcmp(line, "OpenConnect network policy refused"))
 		fputs(_("Local forwarding policy or IPsec selectors rejected the connection.\n"), stderr);
 	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "OpenConnect rejected incomplete gateway selectors"))
+		fputs(_("Negotiated IPsec selectors do not cover the configured gateway services.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
 		 !strcmp(line, "OpenConnect stopped at unprocessed configuration"))
 		fputs(_("Server configuration requires processing before tunnel setup.\n"), stderr);
 	else if (!strcmp(tag, "IKE") &&

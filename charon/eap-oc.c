@@ -266,6 +266,90 @@ static bool network_policy(ike_sa_t *sa)
 	return FALSE;
 }
 
+/* A responder may legally narrow a proposal. In gateway mode the configured
+ * services are all required, so compare both sets before installing ESP.
+ * Consume only the private copy returned by get_traffic_selectors(). */
+static bool exact_selectors(child_cfg_t *cfg, bool local, linked_list_t *negotiated)
+{
+	linked_list_t *expected = cfg->get_traffic_selectors(cfg, local, NULL);
+	traffic_selector_t *chosen, *want;
+	enumerator_t *outer, *inner;
+	bool ok = FALSE;
+
+	if (!expected)
+		return FALSE;
+	if (!expected->get_count(expected) ||
+	    expected->get_count(expected) != negotiated->get_count(negotiated))
+		goto done;
+	outer = negotiated->create_enumerator(negotiated);
+	while (outer->enumerate(outer, &chosen)) {
+		inner = expected->create_enumerator(expected);
+		while (inner->enumerate(inner, &want)) {
+			if (!want->is_dynamic(want) && want->equals(want, chosen)) {
+				expected->remove_at(expected, inner);
+				want->destroy(want);
+				break;
+			}
+		}
+		inner->destroy(inner);
+	}
+	outer->destroy(outer);
+	ok = !expected->get_count(expected);
+done:
+	expected->destroy_offset(expected, offsetof(traffic_selector_t, destroy));
+	return ok;
+}
+
+/* The bus is process-wide. Other authentication methods, including the
+ * standard certificate-only profiles, do not belong to this plugin. */
+static bool our_gateway(ike_sa_t *sa)
+{
+	peer_cfg_t *peer = sa ? sa->get_peer_cfg(sa) : NULL;
+	auth_cfg_t *auth;
+	enumerator_t *rounds;
+	bool found = FALSE;
+
+	if (!peer || !streq(lib->settings->get_str(lib->settings,
+			  "%s.plugins.eap-oc.mode", "host", lib->ns), "gateway"))
+		return FALSE;
+	rounds = peer->create_auth_cfg_enumerator(peer, TRUE);
+	while (rounds->enumerate(rounds, &auth)) {
+		if ((uintptr_t)auth->get(auth, AUTH_RULE_AUTH_CLASS) == AUTH_CLASS_EAP &&
+		    (uintptr_t)auth->get(auth, AUTH_RULE_EAP_TYPE) == OC_AC_METHOD &&
+		    (uintptr_t)auth->get(auth, AUTH_RULE_EAP_VENDOR) == OC_AC_PEN) {
+			found = TRUE;
+			break;
+		}
+	}
+	rounds->destroy(rounds);
+	return found;
+}
+
+static bool check_negotiated(listener_t *listener, ike_sa_t *sa, child_sa_t *child,
+			     narrow_hook_t phase, linked_list_t *local, linked_list_t *remote)
+{
+	child_cfg_t *cfg;
+	traffic_selector_t *ts;
+
+	if ((phase != NARROW_INITIATOR_POST_NOAUTH && phase != NARROW_INITIATOR_POST_AUTH &&
+	     phase != NARROW_RESPONDER_POST) || !our_gateway(sa))
+		return TRUE;
+	cfg = child ? child->get_config(child) : NULL;
+	if (cfg && cfg->get_mode(cfg) == MODE_TUNNEL &&
+	    exact_selectors(cfg, TRUE, local) && exact_selectors(cfg, FALSE, remote)) {
+		DBG1(DBG_IKE, "OpenConnect verified negotiated gateway selectors");
+		return TRUE;
+	}
+	/* An empty set aborts installation. Never add, rewrite or restore
+	 * selectors the peer did not authorize. TRUE retains the listener. */
+	while (remote->remove_first(remote, (void **)&ts) == SUCCESS)
+		ts->destroy(ts);
+	DBG1(DBG_IKE, "OpenConnect rejected incomplete gateway selectors");
+	return TRUE;
+}
+
+static listener_t gateway_listener = { .narrow = check_negotiated };
+
 /* A redirect changes the destination address, never the trusted identity.
  * Require a completed public-key authentication round for that identity. */
 static bool authenticated_server(ike_sa_t *sa, identification_t *server)
@@ -632,6 +716,9 @@ static int features(plugin_t *plugin, plugin_feature_t **out)
 
 static void close_plugin(plugin_t *plugin)
 {
+#ifndef OC_TEST_RESPONDER
+	charon->bus->remove_listener(charon->bus, &gateway_listener);
+#endif
 	lib->set(lib, "oc-eap-bind-v1", NULL);
 	free(plugin);
 }
@@ -644,6 +731,9 @@ PLUGIN_DEFINE(eap_oc)
 		return NULL;
 	}
 	if (plugin) {
+#ifndef OC_TEST_RESPONDER
+		charon->bus->add_listener(charon->bus, &gateway_listener);
+#endif
 		plugin->get_name = plugin_name;
 		plugin->get_features = features;
 		plugin->destroy = close_plugin;
