@@ -154,7 +154,10 @@ TESTS_ENVIRONMENT = srcdir="$(srcdir)" \
 	EXEEXT=$(EXEEXT) \
 	LSAN_OPTIONS=suppressions=$(srcdir)/suppressions.lsan
 
-C_TESTS = lzstest seqtest buftest aggauthtest ikeeaptest
+C_TESTS = lzstest seqtest buftest aggauthtest ikeeaptest eapactest
+eapactest_SOURCES = eapactest.c $(top_srcdir)/eap-anyconnect.c $(top_srcdir)/ike-eap.c $(top_srcdir)/agg-auth.c
+eapactest_CFLAGS = $(LIBXML2_CFLAGS)
+eapactest_LDADD = $(LIBXML2_LIBS)
 ikeeaptest_SOURCES = ikeeaptest.c $(top_srcdir)/ike-eap.c
 aggauthtest_SOURCES = aggauthtest.c $(top_srcdir)/agg-auth.c
 aggauthtest_CFLAGS = $(LIBXML2_CFLAGS)

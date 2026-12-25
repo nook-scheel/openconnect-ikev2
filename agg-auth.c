@@ -49,7 +49,7 @@ int oc_agg_read(struct oc_agg_message *msg, const char *data, size_t len,
 	    !attr(root, "client", "vpn") || !attr(root, "aggregate-auth-version", "2")))
 		goto bad;
 	msg->first = xmlStrEqual(root->name, BAD_CAST "config-auth") ? root->children : root;
-	if (msg->first)
+	if (msg->first || (format == OC_AGG_IKE && attr(root, "type", "hello")))
 		return 0;
 bad:
 	oc_agg_release(msg);
@@ -99,6 +99,15 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 	int token = 0, session = 0, capabilities = 0, config = 0;
 	int complete = attr(root, "type", "complete");
 
+	if (attr(root, "type", "hello")) {
+		if (previous != OC_AGG_START)
+			return -EINVAL;
+		for (n = msg->first; n; n = n->next)
+			if (!xmlIsBlankNode(n))
+				return -EINVAL;
+		next->event = OC_AGG_HELLO;
+		return 0;
+	}
 	for (n = msg->first; n; n = n->next) {
 		if (n->type != XML_ELEMENT_NODE)
 			continue;
@@ -137,7 +146,7 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 	}
 	if (!attr(root, "type", "auth-request"))
 		return -EINVAL;
-	if (previous == OC_AGG_START && cert && !auth && !marker) {
+	if ((previous == OC_AGG_START || previous == OC_AGG_HELLO) && cert && !auth && !marker) {
 		next->event = OC_AGG_CERTIFICATE;
 		return 0;
 	}

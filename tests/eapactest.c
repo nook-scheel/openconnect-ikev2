@@ -1,0 +1,92 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+#include <config.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include "../eap-anyconnect.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+#define XML(t, body) "<config-auth client='vpn' type='" t "' aggregate-auth-version='2'>" body "</config-auth>"
+#define HELLO "<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>"
+#define CERT XML("auth-request", "<client-cert-request/>")
+#define FORM XML("auth-request", "<auth id='login'><form><input type='text' name='username'/>" \
+	"<input type='password' name='password'/></form></auth>")
+#define DONE XML("complete", "<auth id='success'/><config/>")
+
+static size_t packet(uint8_t buf[512], uint8_t id, const char *xml)
+{
+	const uint8_t header[16] = { 1, id, 0, 0, 254, 0, 0, 9, 0x44, 0x42, 0x52, 0x50 };
+	size_t len = strlen(xml);
+
+	if (len > 512 - sizeof(header))
+		return 0;
+	memcpy(buf, header, sizeof(header));
+	memcpy(buf + sizeof(header), xml, len);
+	buf[14] = len >> 8;
+	buf[15] = len;
+	len += sizeof(header);
+	buf[2] = len >> 8;
+	buf[3] = len;
+	return len;
+}
+
+static int rejected(const uint8_t *buf, size_t len)
+{
+	struct oc_eap_ac s = { 0 };
+	uint8_t retry[512];
+	size_t n = packet(retry, 1, HELLO);
+	CHECK(oc_eap_ac_request(&s, buf, len) < 0);
+	CHECK(s.agg.event == OC_AGG_STOP && !s.agg.username_requested);
+	CHECK(oc_eap_ac_request(&s, retry, n) < 0);
+	return 0;
+}
+
+int main(void)
+{
+	struct oc_eap_ac s = { 0 }, stale;
+	uint8_t buf[512];
+	const uint8_t failure[] = {4, 0, 0, 4};
+	const uint8_t success[] = {3, 0, 0, 4};
+	size_t i, n;
+
+	n = packet(buf, 255, HELLO);
+	for (i = 0; i < n; i++)
+		CHECK(!rejected(buf, i));
+	for (i = 0; i < 16; i++) {
+		if (i == 1)
+			continue;
+		buf[i] ^= 1;
+		CHECK(!rejected(buf, n));
+		buf[i] ^= 1;
+	}
+	CHECK(!oc_eap_ac_request(&s, buf, n));
+	CHECK(s.agg.event == OC_AGG_HELLO && s.id == 255);
+	stale = s;
+	n = packet(buf, 255, CERT);
+	CHECK(oc_eap_ac_request(&stale, buf, n) < 0 && stale.agg.event == OC_AGG_STOP);
+	CHECK(!rejected(buf, n));
+	n = packet(buf, 0, CERT);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_CERTIFICATE);
+	n = packet(buf, 7, FORM);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_PASSWORD);
+	CHECK(s.agg.username_requested);
+	stale = s;
+	CHECK(oc_eap_ac_request(&stale, failure, sizeof(failure)) == -EACCES);
+	CHECK(stale.agg.event == OC_AGG_STOP && !stale.agg.username_requested);
+	n = packet(buf, 8, DONE);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_CONFIG_REQUIRED);
+	CHECK(oc_eap_ac_request(&s, success, sizeof(success)) < 0);
+	CHECK(!rejected(success, sizeof(success)));
+	n = packet(buf, 1, XML("hello", "<error/>"));
+	CHECK(!rejected(buf, n));
+	n = packet(buf, 1, HELLO);
+	memcpy(buf + n, buf + 12, n - 12);
+	n += n - 12;
+	buf[3] = n;
+	CHECK(!rejected(buf, n));
+	n = packet(buf, 1, HELLO);
+	buf[3] += 5;
+	memcpy(buf + n, "\0\1\0\1X", 5);
+	CHECK(!rejected(buf, n + 5));
+	return 0;
+}

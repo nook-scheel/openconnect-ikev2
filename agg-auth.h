@@ -24,6 +24,7 @@ void oc_agg_release(struct oc_agg_message *msg);
  * transport must separately establish trust and verify the final result. */
 enum oc_agg_event {
 	OC_AGG_START,
+	OC_AGG_HELLO,
 	OC_AGG_CERTIFICATE,
 	OC_AGG_PASSWORD,
 	OC_AGG_COMPLETE,

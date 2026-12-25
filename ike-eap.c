@@ -18,35 +18,33 @@ static void write16(uint8_t *p, unsigned value)
 	p[1] = value;
 }
 
-int oc_ike_eap_read(struct oc_eap_packet *out, const uint8_t *buf, size_t len)
+int oc_eap_read(struct oc_eap_packet *out, const uint8_t *buf, size_t len)
 {
 	struct oc_eap_packet p = { 0 };
-	size_t offset = 9;
+	size_t offset = 5;
 
 	*out = p;
-	if (!buf || len < 8 || len > UINT16_MAX ||
-	    read16(buf + 2) != len || read16(buf + 6) != len - 4)
+	if (!buf || len < 4 || len > UINT16_MAX || read16(buf + 2) != len)
 		return -EINVAL;
-	p.next = buf[0];
-	p.code = buf[4];
-	p.id = buf[5];
+	p.code = buf[0];
+	p.id = buf[1];
 	switch (p.code) {
 	case OC_EAP_SUCCESS:
 	case OC_EAP_FAILURE:
-		if (len != 8)
+		if (len != 4)
 			return -EINVAL;
 		break;
 	case OC_EAP_REQUEST:
 	case OC_EAP_RESPONSE:
-		if (len < offset || !buf[8])
+		if (len < offset || !buf[4])
 			return -EINVAL;
-		p.type = buf[8];
+		p.type = buf[4];
 		if (p.type == EAP_EXPANDED) {
-			offset = 16;
+			offset = 12;
 			if (len < offset)
 				return -EINVAL;
-			p.vendor = (buf[9] << 16) | read16(buf + 10);
-			p.method = ((uint32_t)read16(buf + 12) << 16) | read16(buf + 14);
+			p.vendor = (buf[5] << 16) | read16(buf + 6);
+			p.method = ((uint32_t)read16(buf + 8) << 16) | read16(buf + 10);
 		}
 		p.data = buf + offset;
 		p.len = len - offset;
@@ -55,6 +53,18 @@ int oc_ike_eap_read(struct oc_eap_packet *out, const uint8_t *buf, size_t len)
 		return -EINVAL;
 	}
 	*out = p;
+	return 0;
+}
+
+int oc_ike_eap_read(struct oc_eap_packet *out, const uint8_t *buf, size_t len)
+{
+	if (!buf || len < 8 || len > UINT16_MAX || read16(buf + 2) != len) {
+		*out = (struct oc_eap_packet){ 0 };
+		return -EINVAL;
+	}
+	if (oc_eap_read(out, buf + 4, len - 4))
+		return -EINVAL;
+	out->next = buf[0];
 	return 0;
 }
 

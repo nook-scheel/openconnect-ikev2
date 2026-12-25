@@ -15,6 +15,9 @@ struct oc_eap_packet {
 	size_t len;
 };
 
+/* Raw EAP message supplied by an IKE implementation, without the IKE header. */
+int oc_eap_read(struct oc_eap_packet *out, const uint8_t *buf, size_t len);
+
 /* One isolated payload of type 48, including its generic IKE header.
  * Call only after the IKE layer has verified integrity and peer identity.
  * Success here is syntactic only. The caller checks method, ID and state. */
