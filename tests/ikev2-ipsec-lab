@@ -6,6 +6,7 @@ binary=$(realpath "${1:?pass the Linux openconnect executable}")
 test -x "$binary"
 image=oc-ike-dev:local
 if [ "${2-}" = --eap ]; then image=oc-ike6-dev:local; fi
+if [ "${2-}" = --gateway ]; then image=oc-gateway-lab:local; fi
 scenario() (
 mode=$1
 network=oc-ipsec-$$-$mode
@@ -14,11 +15,16 @@ forward4=0
 forward6=0
 server=
 frontend=
+lan=
+allowed=
+other=
+origin=
 cleanup() {
-	for node in "$client" "$server" "$frontend"; do
+	for node in "$client" "$server" "$frontend" "$allowed" "$other"; do
 		[ -n "$node" ] || continue
 		docker rm -f "$node" >/dev/null || true
 	done
+	[ -z "$lan" ] || docker network rm "$lan" >/dev/null
 	docker network rm "$network" >/dev/null
 }
 docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated "$network" >/dev/null
@@ -39,7 +45,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	esac
 	server=$(peer -v "$dir/oc-responder.so:$plugin:ro")
 	case "$mode" in
-	eap-forward4) forward4=1 ;;
+	eap-forward4|eap-gateway*) forward4=1 ;;
 	eap-forward6) forward6=1 ;;
 	esac
 	client=$(peer -v "$binary:/opt/oc:ro" -v "$dir/oc-peer.so:$plugin:ro")
@@ -47,6 +53,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	test "$(docker exec "$client" cat /proc/sys/net/ipv6/conf/all/forwarding)" = "$forward6"
 else
 	server=$(peer)
+	if [ "$mode" = gateway ]; then forward4=1; fi
 	client=$(peer -v "$binary:/opt/oc:ro")
 fi
 addr() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
@@ -55,11 +62,33 @@ dst=$(addr "$server")
 test -n "$src"
 test -n "$dst"
 test "$src" != "$dst"
+if [ "$mode" = gateway ]; then
+	# All traffic remains on two isolated bridges. The gateway may only
+	# forward ICMP protected by a matching IPsec tunnel, in both directions.
+	docker exec "$client" iptables -P FORWARD DROP
+	docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated "$network-lan" >/dev/null
+	lan=$network-lan
+	docker network connect "$lan" "$client"
+	gw=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$lan\").IPAddress}}" "$client")
+	allowed=$(docker run --rm -d --network "$lan" --cap-add NET_ADMIN "$image" sleep 180)
+	other=$(docker run --rm -d --network "$lan" --cap-add NET_ADMIN "$image" sleep 180)
+	origin=$(addr "$allowed")
+	test -n "$gw"
+	test -n "$origin"
+	for node in "$allowed" "$other"; do
+		docker exec "$node" ip route add "$dst/32" via "$gw"
+	done
+	docker exec "$server" ip route add "$origin/32" via "$src"
+	docker exec "$client" iptables -A FORWARD -p icmp -s "$origin" -d "$dst" -m policy --dir out --pol ipsec --mode tunnel -j ACCEPT
+	docker exec "$client" iptables -A FORWARD -p icmp -s "$dst" -d "$origin" -m policy --dir in --pol ipsec --mode tunnel -j ACCEPT
+elif [ "${mode#eap-gateway}" != "$mode" ]; then
+	origin=192.0.2.2
+fi
 cert() {
-	docker exec -i "$1" sh -es -- "$2" <<'PEER'
+	docker exec -i "$1" sh -es -- "$2" "${3:-0}" <<'PEER'
 umask 077
 test -z "$(ip route show default)"
-test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0
+test "$(cat /proc/sys/net/ipv4/ip_forward)" = "$2"
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
 	-subj "/CN=$1.example" -addext "subjectAltName=DNS:$1.example" \
 	-addext "basicConstraints=critical,CA:FALSE" \
@@ -67,7 +96,7 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
 PEER
 }
 cert "$server" server
-if [ "$image" = oc-ike-dev:local ]; then cert "$client" client; fi
+if [ "$image" != oc-ike6-dev:local ]; then cert "$client" client "$forward4"; fi
 pin() {
 	docker exec "$1" cat /etc/swanctl/x509/local.pem |
 		docker exec -i "$2" sh -ec 'cat >/etc/swanctl/x509/peer.pem; test -s /etc/swanctl/x509/peer.pem'
@@ -83,7 +112,7 @@ if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ] || [ "$mode" = eap-redir
 else
 	pin "$server" "$client"
 fi
-if [ "$image" = oc-ike-dev:local ]; then pin "$client" "$server"; fi
+if [ "$image" != oc-ike6-dev:local ]; then pin "$client" "$server"; fi
 if [ "$image" = oc-ike6-dev:local ]; then
 	docker exec -i "$client" sh -es -- "$mode" <<'PEER'
 umask 077
@@ -125,7 +154,7 @@ if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
 fi
 configure() {
-	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" <<'PEER'
+	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" "$origin" <<'PEER'
 mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
@@ -143,6 +172,24 @@ if [ "${5#eap}" != "$5" ]; then
 		peer_cert=
 	fi
 fi
+local_ts=$1/32[1]
+remote_ts=$2/32[1]
+gateway_settings=
+if [ -n "$7" ]; then
+	if [ "$3" = client ]; then
+		local_ts=$7/32[1]
+		gateway_settings="mode = gateway
+      gateway_source = $7
+      gateway_destination = $2"
+		case "$5" in
+		eap-gateway-host) local_ts=$1/32[1] ;;
+		eap-gateway-wide) local_ts=192.0.2.0/24[1] ;;
+		eap-gateway-dst) remote_ts=198.51.100.1/32[1] ;;
+		esac
+	else
+		remote_ts=$7/32[1]
+	fi
+fi
 cat >/etc/strongswan.conf <<CONF
 swanctl {
   load = $plugins
@@ -152,6 +199,7 @@ charon {
   plugins {
     eap-oc {
       profile = DC
+      $gateway_settings
       test_redirect = $6
     }
     vici {
@@ -180,8 +228,8 @@ connections {
     children {
       oc-data {
         mode = tunnel
-        local_ts = $1/32[1]
-        remote_ts = $2/32[1]
+        local_ts = $local_ts
+        remote_ts = $remote_ts
         esp_proposals = aes256-sha256
       }
     }
@@ -223,14 +271,17 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 		result=$(sas "$node")
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
-	if [ "$mode" = eap-forward4 ] || [ "$mode" = eap-forward6 ]; then
-		docker exec "$client" grep -F 'OpenConnect cannot confirm forwarding is disabled' /tmp/ike.log
+	case "$mode" in
+	eap-forward4|eap-forward6|eap-gateway-host|eap-gateway-wide|eap-gateway-dst)
+		docker exec "$client" grep -F 'OpenConnect network policy refused' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
 		test "$(docker exec "$client" cat /proc/sys/net/ipv4/ip_forward)" = "$forward4"
 		test "$(docker exec "$client" cat /proc/sys/net/ipv6/conf/all/forwarding)" = "$forward6"
 		echo "PASS $mode refused before init"
-		exit 0
-	fi
+		exit 0 ;;
+	eap-gateway)
+		docker exec "$client" grep -F 'OpenConnect verified gateway traffic selectors' /tmp/ike.log ;;
+	esac
 	if [ "$mode" = eap-host ]; then
 		docker exec "$client" grep -F 'OpenConnect profile does not match IKE server identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
@@ -245,14 +296,14 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap|eap-redirect) expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
+	eap|eap-redirect|eap-gateway) expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
 	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
 	eap-filter) expected='OpenConnect certificate selection refused' ;;
 	*) exit 1 ;;
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
-	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ]; then
+	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ] && [ "$mode" != eap-gateway ]; then
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
 	fi
 	echo "PASS $mode certificate challenge"
@@ -284,12 +335,33 @@ for node in "$client" "$server"; do
 	count=$(docker exec "$node" ip xfrm state count)
 	printf '%s\n' "$count" | grep -Eq 'SAD count 2$'
 done
-docker exec "$client" ping -n -c 3 -i .2 -W 2 "$dst"
+expect_drop() {
+	rc=0
+	docker exec "$1" ping -n -c 1 -W 1 "$dst" || rc=$?
+	test "$rc" = 1
+	rules=$(docker exec "$client" iptables -vnxL FORWARD)
+	printf '%s\n' "$rules"
+	printf '%s\n' "$rules" | grep -Eq "^Chain FORWARD .*DROP $2 packets?,"
+	test "$(printf '%s\n' "$rules" | grep -Ec '^ +3 +[0-9]+ +ACCEPT .*policy match dir (in|out) pol ipsec mode tunnel')" = 2
+}
+if [ "$mode" = gateway ]; then
+	docker exec "$allowed" ping -n -c 3 -i .2 -W 2 "$dst"
+	expect_drop "$other" 1
+else
+	docker exec "$client" ping -n -c 3 -i .2 -W 2 "$dst"
+fi
 for node in "$client" "$server"; do
 	stats=$(sas "$node")
 	printf '%s\n' "$stats"
 	printf '%s\n' "$stats" | grep -q 'oc-host: .*ESTABLISHED, IKEv2'
 	printf '%s\n' "$stats" | grep -q 'oc-data: .*INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128'
+	if [ "$mode" = gateway ]; then
+		side=local
+		if [ "$node" = "$server" ]; then side=remote; fi
+		printf '%s\n' "$stats" | awk -v side="$side" -v ip="$origin" '
+			$1 == side && ($2 == ip "/32[icmp]" || $2 == ip "/32[1]") { found=1 }
+			END { exit !found }'
+	fi
 	for direction in in out; do
 		printf '%s\n' "$stats" | grep -Eq "^ +$direction +.* +3 packets"
 	done
@@ -300,9 +372,18 @@ for node in "$client" "$server"; do
 	test -z "$after"
 	empty_sad "$node"
 done
-echo 'PASS IPsec'
+if [ "$mode" = gateway ]; then
+	expect_drop "$allowed" 2
+	echo "PASS IPsec gateway"
+else
+	echo 'PASS IPsec'
+fi
 )
 if [ "${2-}" = --eap ]; then
+	scenario eap-gateway
+	scenario eap-gateway-host
+	scenario eap-gateway-wide
+	scenario eap-gateway-dst
 	scenario eap-forward4
 	scenario eap-forward6
 	scenario eap-mismatch
@@ -313,6 +394,8 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-ambiguous
 	scenario eap-nokey
 	scenario eap
+elif [ "${2-}" = --gateway ]; then
+	scenario gateway
 else
 	scenario mismatch
 	scenario trusted

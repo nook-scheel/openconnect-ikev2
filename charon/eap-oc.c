@@ -67,8 +67,9 @@ static void dispose(eap_method_t *method)
 #include <dirent.h>
 #include <errno.h>
 
-/* The lab peer has no gateway policy implementation. Require non-forwarding
- * Linux namespaces, including per-interface overrides and future defaults.
+#include <arpa/inet.h>
+
+/* Check non-forwarding namespaces, including per-interface overrides.
  * This is a precondition for EAP, not enforcement for an established SA. */
 static bool forwarding_off(const char *directory)
 {
@@ -107,6 +108,68 @@ static bool forwarding_off(const char *directory)
 	}
 	closedir(dir);
 	return ok;
+}
+
+/* The initial gateway mode supports one explicitly configured IPv4 pair.
+ * Never reinterpret a host-only or dynamic virtual IP as a LAN selector. */
+static bool single_address(child_cfg_t *child, bool local, struct in_addr address)
+{
+	linked_list_t *list = child->get_traffic_selectors(child, local, NULL);
+	traffic_selector_t *ts;
+	bool ok = FALSE;
+
+	if (!list)
+		return FALSE;
+	if (list->get_count(list) == 1 && list->get_first(list, (void **)&ts) == SUCCESS &&
+	    !ts->is_dynamic(ts) && ts->get_type(ts) == TS_IPV4_ADDR_RANGE) {
+		chunk_t expected = chunk_from_thing(address);
+		ok = chunk_equals(ts->get_from_address(ts), expected) &&
+		     chunk_equals(ts->get_to_address(ts), expected);
+	}
+	list->destroy_offset(list, offsetof(traffic_selector_t, destroy));
+	return ok;
+}
+
+static bool gateway_policy(ike_sa_t *sa)
+{
+	peer_cfg_t *peer = sa->get_peer_cfg(sa);
+	child_cfg_t *child;
+	enumerator_t *configs;
+	struct in_addr src, dst;
+	char *source, *destination;
+	bool ok = FALSE;
+
+	source = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.gateway_source",
+				       NULL, lib->ns);
+	destination = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.gateway_destination",
+					    NULL, lib->ns);
+	if (!peer || !source || !destination || inet_pton(AF_INET, source, &src) != 1 ||
+	    inet_pton(AF_INET, destination, &dst) != 1 || !src.s_addr || !dst.s_addr ||
+	    src.s_addr == dst.s_addr)
+		return FALSE;
+	configs = peer->create_child_cfg_enumerator(peer);
+	if (configs->enumerate(configs, &child)) {
+		ok = child->get_mode(child) == MODE_TUNNEL &&
+		     single_address(child, TRUE, src) && single_address(child, FALSE, dst) &&
+		     !configs->enumerate(configs, &child);
+	}
+	configs->destroy(configs);
+	return ok;
+}
+
+static bool network_policy(ike_sa_t *sa)
+{
+	char *mode = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.mode",
+					   "host", lib->ns);
+	if (!forwarding_off("/proc/sys/net/ipv6/conf"))
+		return FALSE;
+	if (streq(mode, "host"))
+		return forwarding_off("/proc/sys/net/ipv4/conf");
+	if (streq(mode, "gateway") && gateway_policy(sa)) {
+		DBG1(DBG_IKE, "OpenConnect verified gateway traffic selectors");
+		return TRUE;
+	}
+	return FALSE;
 }
 
 /* A redirect changes the destination address, never the trusted identity.
@@ -260,12 +323,11 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 
 	DBG1(DBG_IKE, "OC plugin processing EAP request");
 	*out = NULL;
-	if (!forwarding_off("/proc/sys/net/ipv4/conf") ||
-	    !forwarding_off("/proc/sys/net/ipv6/conf")) {
-		DBG1(DBG_IKE, "OpenConnect cannot confirm forwarding is disabled");
+	if (!sa || !network_policy(sa)) {
+		DBG1(DBG_IKE, "OpenConnect network policy refused");
 		return FAILED;
 	}
-	if (!sa || (!m->server && !bind_profile(m, sa)) ||
+	if ((!m->server && !bind_profile(m, sa)) ||
 	    m->sa_id != sa->get_unique_id(sa) ||
 	    !m->server->equals(m->server, sa->get_other_id(sa)))
 		return FAILED;
