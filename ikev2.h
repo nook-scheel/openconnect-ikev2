@@ -1,12 +1,19 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 #ifndef OC_IKEV2_H
 #define OC_IKEV2_H
-#ifdef OPENCONNECT_GNUTLS
+#include <stddef.h>
 struct ikev2_cert_filter {
 	char *org;
 	char *unit;
 	char *eku;
 };
+/* Pass a zero-initialized filter and release it with ikev2_filter_clear(). */
+int ikev2_profile_load(const char *file, const char *name, char **address,
+		       struct ikev2_cert_filter *filter);
+void ikev2_filter_clear(struct ikev2_cert_filter *filter);
+#ifdef OPENCONNECT_GNUTLS
+int ikev2_cert_der(const unsigned char *data, size_t size,
+		   const struct ikev2_cert_filter *filter);
 int ikev2_cert_check(const char *file, const struct ikev2_cert_filter *filter);
 #endif
 #ifdef HAVE_IKEV2_VICI

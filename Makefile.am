@@ -26,7 +26,7 @@ noinst_PROGRAMS :=
 AM_CFLAGS = @WFLAGS@
 AM_CPPFLAGS = -DLOCALEDIR="\"$(localedir)\""
 
-openconnect_SOURCES = xml.c main.c ikev2.c ikev2.h ikev2-cert.c
+openconnect_SOURCES = xml.c main.c ikev2.c ikev2.h ikev2-profile.c ikev2-cert.c
 openconnect_CFLAGS = $(AM_CFLAGS) $(SSL_CFLAGS) $(DTLS_SSL_CFLAGS) \
 	$(LIBXML2_CFLAGS) $(JSON_CFLAGS) $(LIBPROXY_CFLAGS) \
 	$(ZLIB_CFLAGS) $(LIBSTOKEN_CFLAGS) $(LIBPSKC_CFLAGS) \

@@ -71,6 +71,46 @@ else
 	pin "$server" "$client"
 fi
 if [ "$image" = oc-ike-dev:local ]; then pin "$client" "$server"; fi
+if [ "$image" = oc-ike6-dev:local ]; then
+	docker exec -i "$client" sh -es -- "$mode" <<'PEER'
+umask 077
+mkdir /etc/openconnect
+host=server.example
+if [ "$1" = eap-host ]; then host=other.example; fi
+cat >/etc/openconnect/profile.xml <<XML
+<AnyConnectProfile>
+<ClientInitialization>
+<CertificateMatch>
+<MatchOnlyCertsWithEKU>true</MatchOnlyCertsWithEKU>
+<MatchOnlyCertsWithKU>false</MatchOnlyCertsWithKU>
+<ExtendedKeyUsage><CustomExtendedMatchKey>1.2.3.4</CustomExtendedMatchKey></ExtendedKeyUsage>
+<DistinguishedName>
+<DistinguishedNameDefinition Operator="Equal" Wildcard="Disabled" MatchCase="Disabled">
+<Name>OU</Name><Pattern>VPN Users</Pattern></DistinguishedNameDefinition>
+<DistinguishedNameDefinition Operator="Equal" Wildcard="Disabled" MatchCase="Disabled">
+<Name>O</Name><Pattern>example inc</Pattern></DistinguishedNameDefinition>
+</DistinguishedName></CertificateMatch></ClientInitialization>
+<ServerList><HostEntry><HostName>DC</HostName><HostAddress>$host</HostAddress>
+<PrimaryProtocol>IPsec</PrimaryProtocol></HostEntry></ServerList></AnyConnectProfile>
+XML
+leaf() {
+	key=/dev/null
+	if [ "$1" = matching ] && [ "$mode" != eap-nokey ]; then
+		key=/etc/swanctl/private/leaf.pem
+	fi
+	openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+		-subj "/O=Example Inc/OU=$2/CN=client.example" \
+		-addext subjectAltName=DNS:client.example \
+		-addext basicConstraints=critical,CA:FALSE \
+		-addext extendedKeyUsage=clientAuth,1.2.3.4 \
+		-keyout "$key" -out "/etc/swanctl/x509/$1.pem" 2>/tmp/gen-leaf.log
+}
+mode=$1
+leaf unrelated Staff
+if [ "$1" != eap-filter ]; then leaf matching 'VPN Users'; fi
+if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
+PEER
+fi
 configure() {
 	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" <<'PEER'
 mkdir -m 700 /run/openconnect
@@ -80,7 +120,7 @@ local_auth=pubkey
 remote_auth=pubkey
 local_cert="certs = local.pem"
 peer_cert="certs = peer.pem"
-if [ "$5" = eap ] || [ "$5" = eap-mismatch ]; then
+if [ "${5#eap}" != "$5" ]; then
 	extra=eap-oc
 	if [ "$3" = client ]; then
 		local_auth=eap-1145197136-9
@@ -97,6 +137,9 @@ swanctl {
 charon {
   load = $plugins kernel-netlink socket-default vici $extra
   plugins {
+    eap-oc {
+      profile = DC
+    }
     vici {
       socket = unix:///run/openconnect/charon.vici
     }
@@ -150,7 +193,7 @@ empty_sad() {
 	count=$(docker exec "$1" ip xfrm state count)
 	printf '%s\n' "$count" | grep -Eq 'SAD count 0$'
 }
-if [ "$mode" = eap ]; then
+if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
 		docker exec "$node" grep -E 'OC plugin|OpenConnect|authentication of|signal|failed' /tmp/ike.log
@@ -160,7 +203,19 @@ if [ "$mode" = eap ]; then
 	done
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
-	echo 'PASS EAP negotiation stopped at certificate challenge'
+	case "$mode" in
+	eap) expected='OpenConnect matched client certificate and key' ;;
+	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
+	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
+	eap-filter) expected='OpenConnect certificate selection refused' ;;
+	eap-host) expected='OpenConnect profile does not match IKE server identity' ;;
+	*) exit 1 ;;
+	esac
+	docker exec "$client" grep -F "$expected" /tmp/ike.log
+	if [ "$mode" != eap ]; then
+		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
+	fi
+	echo "PASS $mode certificate challenge"
 	exit 0
 fi
 if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ]; then
@@ -205,6 +260,10 @@ echo 'PASS IPsec'
 )
 if [ "${2-}" = --eap ]; then
 	scenario eap-mismatch
+	scenario eap-filter
+	scenario eap-host
+	scenario eap-ambiguous
+	scenario eap-nokey
 	scenario eap
 else
 	scenario mismatch
