@@ -91,6 +91,27 @@ static int password_form(xmlNode *auth, int *username)
 	return password ? 0 : -EINVAL;
 }
 
+/* The static lab profile does not process any extensions or pushed
+ * configuration. Never acknowledge such a document as an empty result. */
+static int bare_completion(xmlNode *root, xmlNode *auth)
+{
+	xmlAttr *a;
+	int count = 0;
+
+	if (root->nsDef || auth->nsDef || auth->children || auth->next ||
+	    root->children != auth || !auth->properties || auth->properties->ns ||
+	    auth->properties->next || !xmlStrEqual(auth->properties->name, BAD_CAST "id"))
+		return 0;
+	for (a = root->properties; a; a = a->next) {
+		if (a->ns || (!xmlStrEqual(a->name, BAD_CAST "type") &&
+		    !xmlStrEqual(a->name, BAD_CAST "client") &&
+		    !xmlStrEqual(a->name, BAD_CAST "aggregate-auth-version")))
+			return 0;
+		count++;
+	}
+	return count == 3;
+}
+
 static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 		    struct oc_agg_exchange *next)
 {
@@ -142,6 +163,7 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 				return -EINVAL;
 		/* Do not turn config-bearing completion into a usable session.
 		 * The transport must retain the original bytes for policy processing. */
+		next->bare_completion = bare_completion(root, auth);
 		next->event = config ? OC_AGG_CONFIG_REQUIRED : OC_AGG_COMPLETE;
 		return 0;
 	}

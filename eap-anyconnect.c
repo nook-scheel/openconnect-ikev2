@@ -79,6 +79,22 @@ int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
 	return init_frame(state->id, out, capacity);
 }
 
+int oc_eap_ac_ack(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
+{
+	static const char xml[] =
+		"<config-auth client=\"vpn\" type=\"ack\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version></config-auth>";
+	const size_t total = XML_OFFSET + sizeof(xml) - 1;
+
+	if (!state || !out || state->agg.event != OC_AGG_COMPLETE || !state->agg.bare_completion)
+		return -EINVAL;
+	if (capacity < total)
+		return -ENOSPC;
+	xml_header(out, state->id, total);
+	memcpy(out + XML_OFFSET, xml, sizeof(xml) - 1);
+	return (int)total;
+}
+
 static void append_field(uint8_t *out, uint8_t type, const uint8_t *data, size_t len)
 {
 	out[0] = 0;

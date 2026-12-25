@@ -60,7 +60,20 @@ int main(void)
 	CHECK(!STEP(x, REQUEST("<cert-authenticated/><opaque/>" FORM(PASSWORD))));
 	CHECK(x.event == OC_AGG_PASSWORD && !x.username_requested);
 	CHECK(!STEP(x, DONE) && x.event == OC_AGG_COMPLETE);
-	CHECK(STEP(x, DONE) < 0);
+	CHECK(x.bare_completion);
+	CHECK(STEP(x, DONE) < 0 && !x.bare_completion);
+	const char *extended[] = {
+		WRAP("complete", "<auth id='success' extra='1'/>"),
+		WRAP("complete", "<auth id='success'><message>terms</message></auth>"),
+		WRAP("complete", "<opaque/><auth id='success'/>"),
+		WRAP("complete", "<auth id='success'/><capabilities/>"),
+		"<config-auth client='vpn' aggregate-auth-version='2' type='complete' other='1'>"
+		"<auth id='success'/></config-auth>"
+	};
+	for (i = 0; i < sizeof(extended)/sizeof(*extended); i++) {
+		x = (struct oc_agg_exchange){ .event = OC_AGG_PASSWORD };
+		CHECK(!oc_agg_consume(&x, extended[i], strlen(extended[i])) && !x.bare_completion);
+	}
 	CHECK(!STEP(y, CERT));
 	CHECK(!STEP(y, REQUEST(FORM(USER PASSWORD))));
 	CHECK(y.event == OC_AGG_PASSWORD && y.username_requested);

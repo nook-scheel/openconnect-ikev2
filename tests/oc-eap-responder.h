@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Test-only scripted peer. Never returns EAP Success. */
+/* Test-only scripted peer. Static completion is opt-in. */
 static status_t send_fixture(eap_method_t *method, eap_payload_t **out,
 			     const char *xml)
 {
@@ -88,6 +88,19 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	    reply.id != get_id(method) || reply.code != OC_EAP_RESPONSE || reply.type != 254 ||
 	    reply.vendor != 9 || reply.method != 0x44425250 || reply.len < 5)
 		return FAILED;
+	if (reply.id == 44) {
+		static const char ack[] =
+			"<config-auth client=\"vpn\" type=\"ack\" aggregate-auth-version=\"2\">"
+			"<version who=\"vpn\">OpenConnect</version></config-auth>";
+		if (!lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static", FALSE, lib->ns) ||
+		    reply.len != 4 + sizeof(ack) - 1 || reply.data[0] || reply.data[1] ||
+		    reply.data[2] * 256U + reply.data[3] != reply.len - 4 ||
+		    memcmp(reply.data + 4, ack, sizeof(ack) - 1))
+			return FAILED;
+		((struct method *)method)->completion_ready = TRUE;
+		DBG1(DBG_IKE, "Test peer verified static completion ACK");
+		return SUCCESS;
+	}
 	if (reply.id == 43) {
 		static const char expected[] =
 			"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
@@ -100,7 +113,18 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			return FAILED;
 		}
 		DBG1(DBG_IKE, "Test peer verified login fixture");
+		/* A peer that ends EAP after checking the password but without
+		 * a complete/ack exchange must not establish a client SA. */
+		if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_short", FALSE, lib->ns)) {
+			((struct method *)method)->completion_ready = TRUE;
+			DBG1(DBG_IKE, "Test peer finished EAP without XML completion");
+			return SUCCESS;
+		}
 		set_id(method, 44);
+		if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static", FALSE, lib->ns))
+			return send_fixture(method, out,
+				"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
+				"<auth id='success'/></config-auth>");
 		return send_fixture(method, out,
 			"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
 			"<auth id='success'/><config/></config-auth>");

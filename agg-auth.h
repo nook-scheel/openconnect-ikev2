@@ -35,6 +35,8 @@ enum oc_agg_event {
 struct oc_agg_exchange {
 	enum oc_agg_event event;
 	int username_requested;
+	/* Only a bare completion, without session data or pushed policy. */
+	int bare_completion;
 };
 
 /* Consume one length-delimited XML challenge for a certificate + password

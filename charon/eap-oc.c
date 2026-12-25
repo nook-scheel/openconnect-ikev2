@@ -17,8 +17,9 @@ struct method {
 	struct ikev2_bundle bundle;
 	identification_t *server;
 	uint32_t sa_id;
-	bool proof_sent;
+	bool proof_sent, login_sent;
 #endif
+	bool completion_ready;
 	uint8_t id;
 };
 
@@ -45,9 +46,17 @@ static bool mutual(eap_method_t *method)
 
 static status_t get_msk(eap_method_t *method, chunk_t *key)
 {
-	/* A premature EAP Success must never complete IKE authentication. */
+	struct method *m = (struct method *)method;
+
 	*key = chunk_empty;
-	return FAILED;
+	if (!m->completion_ready) {
+		DBG1(DBG_IKE, "OpenConnect refused incomplete EAP exchange");
+		return FAILED;
+	}
+	/* The lab method authenticates the IKE transcript with a certificate
+	 * and exports no MSK. charon must still exchange and verify both
+	 * final AUTH payloads (RFC 7296 sections 2.15 and 2.16). */
+	return NOT_SUPPORTED;
 }
 
 static void dispose(eap_method_t *method)
@@ -415,6 +424,7 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 	if (len > 0)
 		*out = eap_payload_create_data(chunk_create(wire.ptr, len));
 	chunk_clear(&wire);
+	m->login_sent = *out != NULL;
 	return *out ? NEED_MORE : FAILED;
 }
 
@@ -432,6 +442,8 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	uint8_t payload[256];
 	int len;
 
+	/* A new request after ACK invalidates that completion. */
+	m->completion_ready = FALSE;
 	DBG1(DBG_IKE, "OC plugin processing EAP request");
 	*out = NULL;
 	if (!sa || !network_policy(sa)) {
@@ -445,6 +457,22 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	if (oc_eap_ac_request(&m->exchange, data.ptr, data.len))
 		return FAILED;
 	m->id = m->exchange.id;
+	if (m->exchange.agg.event == OC_AGG_COMPLETE) {
+		/* Restrict this experimental completion profile to the test domain.
+		 * No negotiation or fallback from a key-generating method. */
+		chunk_t fqdn = m->server->get_encoding(m->server);
+		if (!m->login_sent || !authenticated_server(sa, m->server) ||
+		    !chunk_equals(fqdn, chunk_from_str("server.example")) ||
+		    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static",
+					     FALSE, lib->ns))
+			return FAILED;
+		len = oc_eap_ac_ack(&m->exchange, payload, sizeof(payload));
+		if (len < 0)
+			return FAILED;
+		*out = eap_payload_create_data(chunk_create(payload, len));
+		m->completion_ready = *out != NULL;
+		return *out ? NEED_MORE : FAILED;
+	}
 	if (m->exchange.agg.event != OC_AGG_HELLO) {
 		if (m->exchange.agg.event == OC_AGG_PASSWORD)
 			return login_response(m, sa, out);
