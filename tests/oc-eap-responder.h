@@ -5,13 +5,15 @@
 static status_t send_fixture(eap_method_t *method, eap_payload_t **out,
 			     const char *xml)
 {
-	uint8_t message[255] = { 1, get_id(method), 0, 0, 254, 0, 0, 9,
+	uint8_t message[512] = { 1, get_id(method), 0, 0, 254, 0, 0, 9,
 				 0x44, 0x42, 0x52, 0x50 };
 	size_t len = strlen(xml);
 
 	if (len > sizeof(message) - 16)
 		return FAILED;
+	message[2] = (16 + len) >> 8;
 	message[3] = 16 + len;
+	message[14] = len >> 8;
 	message[15] = len;
 	memcpy(message + 16, xml, len);
 	*out = eap_payload_create_data(chunk_create(message, 16 + len));
@@ -113,13 +115,21 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		return SUCCESS;
 	}
 	if (reply.id == 43) {
-		static const char expected[] =
+		static const char login[] =
 			"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
 			"<version who=\"vpn\">OpenConnect</version><auth>"
 			"<password>fixture&amp;&lt;42&gt;</password></auth></config-auth>";
-		if (reply.len != 4 + sizeof(expected) - 1 || reply.data[0] || reply.data[1] ||
+		static const char main_reply[] =
+			"<config-auth client=\"vpn\" type=\"auth-reply\">"
+			"<version who=\"vpn\">OpenConnect</version><session-token/><session-id/>"
+			"<opaque is-for=\"sg\"><tunnel-group>LabGroup</tunnel-group>"
+			"<config-hash>00981</config-hash></opaque><auth><username>example</username>"
+			"<password>fixture&amp;&lt;42&gt;</password></auth></config-auth>";
+		const char *expected = lib->settings->get_bool(lib->settings,
+			"%s.plugins.eap-oc.test_main", FALSE, lib->ns) ? main_reply : login;
+		if (reply.len != 4 + strlen(expected) || reply.data[0] || reply.data[1] ||
 		    reply.data[2] * 256U + reply.data[3] != reply.len - 4 ||
-		    memcmp(reply.data + 4, expected, sizeof(expected) - 1)) {
+		    memcmp(reply.data + 4, expected, strlen(expected))) {
 			DBG1(DBG_IKE, "Test peer rejected login fixture");
 			return FAILED;
 		}
@@ -153,6 +163,14 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			sleep(delay);
 		}
 		set_id(method, 43);
+		if (lib->settings->get_bool(lib->settings,
+				"%s.plugins.eap-oc.test_main", FALSE, lib->ns))
+			return send_fixture(method, out,
+				"<config-auth type='auth-request' client='vpn'><version who='sg'>test</version>"
+				"<opaque is-for='sg'><tunnel-group>LabGroup</tunnel-group>"
+				"<config-hash>00981</config-hash></opaque><csport>443</csport>"
+				"<auth id='main'><form><input name='username' type='text'/>"
+				"<input name='password' type='password'/></form></auth></config-auth>");
 		return send_fixture(method, out,
 			"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
 			"<auth id='login'><form><input type='password' name='password'/>"

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 #include <config.h>
 #include <errno.h>
+#include <stdio.h>
 #include <libxml/chvalid.h>
 #include <string.h>
 #include "eap-anyconnect.h"
@@ -176,12 +177,36 @@ int oc_eap_ac_login(const struct oc_eap_ac *state,
 		"<version who=\"vpn\">OpenConnect</version><auth>";
 	static const char username[] = "<username>", enduser[] = "</username>";
 	static const char pass[] = "<password>", end[] = "</password></auth></config-auth>";
-	size_t total = XML_OFFSET + sizeof(start) + sizeof(pass) + sizeof(end) - 3;
+	char main_start[384];
+	const char *prefix = start;
+	size_t total, prefix_len = sizeof(start) - 1;
 	int u = 0, p;
 	uint8_t *dest;
 
 	if (!state || state->agg.event != OC_AGG_PASSWORD || !out)
 		return -EINVAL;
+	if (state->agg.group[0] || state->agg.config_hash[0]) {
+		const struct oc_agg_exchange *a = &state->agg;
+		int n;
+
+		if (!a->username_requested || !a->group[0] || !a->config_hash[0] ||
+		    !memchr(a->group, 0, sizeof(a->group)) ||
+		    !memchr(a->config_hash, 0, sizeof(a->config_hash)) ||
+		    a->group[strspn(a->group, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")] ||
+		    a->config_hash[strspn(a->config_hash, "0123456789")])
+			return -EINVAL;
+		n = snprintf(main_start, sizeof(main_start),
+			"<config-auth client=\"vpn\" type=\"auth-reply\">"
+			"<version who=\"vpn\">OpenConnect</version>"
+			"<session-token/><session-id/><opaque is-for=\"sg\">"
+			"<tunnel-group>%s</tunnel-group><config-hash>%s</config-hash>"
+			"</opaque><auth>", a->group, a->config_hash);
+		if (n < 0 || (size_t)n >= sizeof(main_start))
+			return -EINVAL;
+		prefix = main_start;
+		prefix_len = n;
+	}
+	total = XML_OFFSET + prefix_len + sizeof(pass) + sizeof(end) - 2;
 	if (state->agg.username_requested) {
 		u = escaped_text(user, user_len, NULL);
 		if (u < 0)
@@ -197,8 +222,8 @@ int oc_eap_ac_login(const struct oc_eap_ac *state,
 		return -ENOSPC;
 	xml_header(out, state->id, total);
 	dest = out + XML_OFFSET;
-	memcpy(dest, start, sizeof(start) - 1);
-	dest += sizeof(start) - 1;
+	memcpy(dest, prefix, prefix_len);
+	dest += prefix_len;
 	if (u) {
 		memcpy(dest, username, sizeof(username) - 1);
 		dest += sizeof(username) - 1;

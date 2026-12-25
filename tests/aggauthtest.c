@@ -12,6 +12,11 @@
 #define USER "<input type='text' name='username'/>"
 #define PASSWORD "<input type='password' name='password'/>"
 #define FORM(fields) "<auth id='login'><form method='POST'>" fields "</form></auth>"
+#define GROUP "<tunnel-group>Example</tunnel-group>"
+#define HASH "<config-hash>00123</config-hash>"
+#define MAIN(data, more) "<config-auth client='vpn' type='auth-request'><version who='sg'>test</version>" \
+	"<opaque is-for='sg'>" data "</opaque><csport>443</csport>" more \
+	"<auth id='main'><form>" USER PASSWORD "</form></auth></config-auth>"
 #define DONE WRAP("complete", "<auth id='success'/>")
 #define STEP(s, xml) oc_agg_consume(&(s), xml, sizeof(xml)-1)
 
@@ -29,6 +34,12 @@ int main(void)
 	struct oc_agg_message msg;
 	struct oc_agg_exchange x = { 0 }, y = { 0 };
 	static const char *invalid[] = {
+		MAIN(GROUP, ""), MAIN(HASH, ""), MAIN(GROUP HASH HASH, ""),
+		MAIN(GROUP GROUP HASH, ""), MAIN(GROUP HASH "<extra/>", ""),
+		MAIN(GROUP HASH, "<csport>443</csport>"), MAIN(GROUP HASH, "<error/>"),
+		MAIN(GROUP "<config-hash>1a</config-hash>", ""),
+		MAIN("<tunnel-group>bad&amp;more</tunnel-group>" HASH, ""),
+		MAIN("<tunnel-group><group/></tunnel-group>" HASH, ""),
 		CERT, DONE, REQUEST(FORM(USER)), REQUEST(FORM(PASSWORD PASSWORD)),
 		REQUEST("<auth id='change-password'><form>" PASSWORD "</form></auth>"),
 		REQUEST("<auth id='login'><form action='/other'>" PASSWORD "</form></auth>"),
@@ -56,6 +67,12 @@ int main(void)
 	CHECK(!oc_agg_read(&msg, DONE, sizeof(DONE)-1, OC_AGG_SSL));
 	CHECK(xmlStrEqual(msg.first->name, BAD_CAST "auth"));
 	oc_agg_release(&msg);
+	CHECK(!bad(MAIN(GROUP HASH, ""), sizeof(MAIN(GROUP HASH, ""))-1, OC_AGG_HELLO));
+	CHECK(!STEP(x, CERT));
+	CHECK(!STEP(x, MAIN(GROUP HASH, "")) && x.event == OC_AGG_PASSWORD);
+	CHECK(!strcmp(x.group, "Example") && !strcmp(x.config_hash, "00123") && x.username_requested);
+	CHECK(STEP(x, MAIN(GROUP HASH, "")) < 0 && !x.group[0] && !x.config_hash[0]);
+	x = (struct oc_agg_exchange){ 0 };
 	CHECK(!STEP(x, CERT) && x.event == OC_AGG_CERTIFICATE);
 	CHECK(!STEP(x, REQUEST("<cert-authenticated/><opaque/>" FORM(PASSWORD))));
 	CHECK(x.event == OC_AGG_PASSWORD && !x.username_requested);

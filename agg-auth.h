@@ -35,6 +35,7 @@ enum oc_agg_event {
 struct oc_agg_exchange {
 	enum oc_agg_event event;
 	int username_requested;
+	char group[65], config_hash[33];
 	/* Only a bare completion, without session data or pushed policy. */
 	int bare_completion;
 };

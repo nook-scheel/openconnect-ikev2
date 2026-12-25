@@ -611,6 +611,14 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 		return FAILED;
 	}
 	m->proof_sent = FALSE;
+	if (m->exchange.agg.group[0]) {
+		char *group = lib->settings->get_str(lib->settings,
+					"%s.plugins.eap-oc.tunnel_group", NULL, lib->ns);
+		if (!group || strcmp(group, m->exchange.agg.group)) {
+			DBG1(DBG_IKE, "OpenConnect refused unexpected EAP tunnel group");
+			return FAILED;
+		}
+	}
 	if (m->exchange.agg.username_requested) {
 		char *name = lib->settings->get_str(lib->settings,
 					"%s.plugins.eap-oc.username", NULL, lib->ns);

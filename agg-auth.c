@@ -46,7 +46,10 @@ int oc_agg_read(struct oc_agg_message *msg, const char *data, size_t len,
 	if (!root || msg->doc->intSubset || msg->doc->extSubset)
 		goto bad;
 	if (format == OC_AGG_IKE && (!tag(root, "config-auth") ||
-	    !attr(root, "client", "vpn") || !attr(root, "aggregate-auth-version", "2")))
+	    !attr(root, "client", "vpn") ||
+	    (!attr(root, "aggregate-auth-version", "2") &&
+	     (xmlHasProp(root, BAD_CAST "aggregate-auth-version") ||
+	      !attr(root, "type", "auth-request")))))
 		goto bad;
 	msg->first = xmlStrEqual(root->name, BAD_CAST "config-auth") ? root->children : root;
 	if (msg->first || (format == OC_AGG_IKE && attr(root, "type", "hello")))
@@ -91,6 +94,69 @@ static int password_form(xmlNode *auth, int *username)
 	return password ? 0 : -EINVAL;
 }
 
+/* Only the two documented opaque values can be echoed, never raw XML. */
+static int field(xmlNode *n, char *out, size_t cap, const char *allowed)
+{
+	const char *v;
+	size_t len;
+
+	if (n->properties || !n->children || n->children->next ||
+	    n->children->type != XML_TEXT_NODE || !n->children->content)
+		return -EINVAL;
+	v = (const char *)n->children->content;
+	len = strlen(v);
+	if (!len || len >= cap || strspn(v, allowed) != len)
+		return -EINVAL;
+	memcpy(out, v, len + 1);
+	return 0;
+}
+
+static int main_form(xmlNode *root, struct oc_agg_exchange *next)
+{
+	xmlNode *n, *opaque = NULL, *auth = NULL;
+	int version = 0, port = 0;
+	char number[6];
+	const char *digits = "0123456789";
+
+	for (n = root->children; n; n = n->next) {
+		if (xmlIsBlankNode(n))
+			continue;
+		if (tag(n, "version") && !version && attr(n, "who", "sg") &&
+		    !xmlFirstElementChild(n))
+			version = 1;
+		else if (tag(n, "csport") && !port && !field(n, number, sizeof(number), digits) &&
+			 !strcmp(number, "443"))
+			port = 1;
+		else if (tag(n, "opaque") && !opaque && attr(n, "is-for", "sg") &&
+			 n->properties && !n->properties->next)
+			opaque = n;
+		else if (tag(n, "auth") && !auth && attr(n, "id", "main") &&
+			 n->properties && !n->properties->next)
+			auth = n;
+		else
+			return -EINVAL;
+	}
+	if (!version || !port || !auth || !opaque)
+		return -EINVAL;
+	for (n = opaque->children; n; n = n->next) {
+		if (xmlIsBlankNode(n))
+			continue;
+		if (tag(n, "tunnel-group") && !next->group[0] &&
+		    !field(n, next->group, sizeof(next->group),
+			   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+			continue;
+		if (tag(n, "config-hash") && !next->config_hash[0] &&
+		    !field(n, next->config_hash, sizeof(next->config_hash), digits))
+			continue;
+		return -EINVAL;
+	}
+	if (!next->group[0] || !next->config_hash[0] ||
+	    password_form(auth, &next->username_requested) || !next->username_requested)
+		return -EINVAL;
+	next->event = OC_AGG_PASSWORD;
+	return 0;
+}
+
 /* The static lab profile does not process any extensions or pushed
  * configuration. Never acknowledge such a document as an empty result. */
 static int bare_completion(xmlNode *root, xmlNode *auth)
@@ -121,6 +187,11 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 	int token = 0, session = 0, capabilities = 0, config = 0;
 	int complete = attr(root, "type", "complete");
 
+	if (!xmlHasProp(root, BAD_CAST "aggregate-auth-version")) {
+		if (previous != OC_AGG_CERTIFICATE)
+			return -EINVAL;
+		return main_form(root, next);
+	}
 	if (attr(root, "type", "hello")) {
 		if (previous != OC_AGG_START)
 			return -EINVAL;

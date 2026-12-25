@@ -338,6 +338,12 @@ local_id=$3.example
 remote_id=$4.example
 eap_identity=
 secret_id=client.example
+test_main=no
+tunnel_group=LabGroup
+case "$5" in
+eap-main-static) test_main=yes ;;
+eap-login-group-mismatch) test_main=yes; tunnel_group=AnotherGroup ;;
+esac
 test_group=no
 case "$5" in
 eap-keyid-static|eap-keyid-missing|eap-keyid-repeated)
@@ -452,6 +458,9 @@ charon {
       $completion_setting
       test_delay = $delay
       test_group = $test_group
+      test_main = $test_main
+      tunnel_group = $tunnel_group
+      username = example
       $gateway_settings
       test_redirect = $6
     }
@@ -638,6 +647,9 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	eap-short)
 		docker exec "$server" grep -F 'Test peer finished EAP without XML completion' /tmp/ike.log
 		expected='OpenConnect refused incomplete EAP exchange' ;;
+	eap-login-group-mismatch)
+		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
+		expected='OpenConnect refused unexpected EAP tunnel group' ;;
 	eap-login-off)
 		expected='OpenConnect stopped at password form' ;;
 	eap-login-group-key|eap-login-missing|eap-login-other|eap-login-ambiguous)
@@ -658,7 +670,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
 	case "$mode" in
-	eap-expired|eap-login-off|eap-login-group-key|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
+	eap-expired|eap-login-group-mismatch|eap-login-off|eap-login-group-key|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
 		docker exec "$server" sh -ec 'if grep -q "login fixture" /tmp/ike.log; then exit 1; fi' ;;
 	eap-default|eap-ambiguous|eap-id-unmatched|eap-filter|eap-nokey)
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
@@ -862,6 +874,8 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-redirect
 	scenario eap-redirect-bad
 	scenario eap-filter
+	scenario eap-main-static
+	scenario eap-login-group-mismatch
 	scenario eap-keyid-static
 	scenario eap-keyid-missing
 	scenario eap-keyid-repeated
