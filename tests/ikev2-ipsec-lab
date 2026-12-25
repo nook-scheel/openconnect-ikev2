@@ -11,12 +11,18 @@ scenario() (
 mode=$1
 routed=0
 static=0
+vip=
 case "$mode" in
-gateway|eap-gateway-static) routed=1 ;;
+eap-vip-static|eap-redirect-vip-static) vip=192.0.2.77 ;;
 esac
 case "$mode" in
-eap-static|eap-gateway-static|eap-redirect-static) static=1 ;;
+gateway|eap-gateway-static|eap-gateway-tcp-static) routed=1 ;;
 esac
+case "$mode" in
+eap-static|eap-*-static) static=1 ;;
+esac
+service_image=$image
+if [ "$mode" = eap-gateway-tcp-static ]; then service_image=oc-ike6-git:local; fi
 network=oc-ipsec-$$-$mode
 client=
 forward4=0
@@ -51,7 +57,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	case "$mode" in
 	eap-redirect*) frontend=$(peer -v "$dir/oc-responder.so:$plugin:ro") ;;
 	esac
-	server=$(peer -v "$dir/oc-responder.so:$plugin:ro")
+	server=$(image=$service_image peer -v "$dir/oc-responder.so:$plugin:ro")
 	case "$mode" in
 	eap-forward4|eap-gateway*) forward4=1 ;;
 	eap-forward6) forward6=1 ;;
@@ -74,6 +80,108 @@ lab_firewall() {
 			oc-gateway-lab:local iptables "$@"
 	fi
 }
+setup_git() {
+	# Transfer only public keys. The SSH daemon serves one disposable
+	# repository and accepts only its client's temporary public key.
+	docker exec "$allowed" ssh-keygen -q -t ed25519 -N '' -f /tmp/client
+	docker exec "$server" ssh-keygen -q -t ed25519 -N '' -f /tmp/host
+	docker exec "$server" cat /tmp/host.pub |
+		docker exec -i "$allowed" sh -ec 'printf "192.0.2.10 " >/tmp/known_hosts; cat >>/tmp/known_hosts'
+	docker exec "$allowed" cat /tmp/client.pub |
+		docker exec -i "$server" sh -ec 'cat >/home/git/authorized_keys; chmod 644 /home/git/authorized_keys'
+	docker exec "$server" runuser -u git -- sh -ec '
+		cd /home/git
+		git init -q -b main --template= sample
+		cd sample
+		printf "isolated IPsec test\n" >README
+		git add README
+		git -c user.name=Lab -c user.email=lab@example.invalid commit -qm fixture'
+	docker exec -i "$server" sh -ec 'cat >/tmp/sshd_config; /usr/bin/sshd -t -f /tmp/sshd_config' <<'CONF'
+ListenAddress 192.0.2.10:22
+HostKey /tmp/host
+PidFile /tmp/sshd.pid
+AuthorizedKeysFile /home/git/authorized_keys
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers git
+DisableForwarding yes
+PermitTTY no
+ForceCommand /usr/bin/git upload-pack /home/git/sample
+CONF
+	docker exec -d "$server" /usr/bin/sshd -D -E /tmp/ssh.log -f /tmp/sshd_config
+}
+clone_fixture() {
+	expected=$(docker exec "$server" runuser -u git -- git -C /home/git/sample rev-parse HEAD)
+	docker exec "$allowed" sh -ec '
+		export GIT_SSH_COMMAND="ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/known_hosts -o BatchMode=yes -o IdentitiesOnly=yes -i /tmp/client"
+		timeout 12 git clone -q --template= git@192.0.2.10:/home/git/sample /tmp/checkout
+		test "$(git -C /tmp/checkout rev-parse HEAD)" = "$1"
+		test "$(cat /tmp/checkout/README)" = "isolated IPsec test"
+		git -C /tmp/checkout fsck --full' sh "$expected" ||
+		{ docker exec "$server" tail -8 /tmp/ssh.log; return 1; }
+	docker exec "$server" grep -Fq "Accepted publickey for git from $origin " /tmp/ssh.log
+	echo 'verified Git clone over SSH, source address, commit and checkout'
+}
+setup_tcp() {
+	# Two protected services behind the IKE endpoint. The second server
+	# also listens on port 22, which must stay outside the allowed set.
+	for ip in 192.0.2.10 198.51.100.11; do
+		docker exec "$server" ip address add "$ip/32" dev lo
+		docker exec "$client" ip route add "$ip/32" via "$dst"
+		for node in "$allowed" "$other"; do
+			docker exec "$node" ip route add "$ip/32" via "$gw"
+		done
+	done
+	docker exec "$server" sh -ec '
+		umask 077
+		openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+			-subj /CN=service.example -addext subjectAltName=IP:192.0.2.10,IP:198.51.100.11 \
+			-keyout /tmp/service.key -out /tmp/service.pem 2>/tmp/gen-service.log'
+	docker exec "$server" cat /tmp/service.pem | docker exec -i "$allowed" sh -ec 'cat >/tmp/service.pem'
+	setup_git
+	for service in 192.0.2.10:22 192.0.2.10:443 198.51.100.11:443 198.51.100.11:22; do
+		ip=${service%:*}
+		port=${service#*:}
+		if [ "$service" != 192.0.2.10:22 ]; then
+			docker exec -d "$server" openssl s_server -accept "$service" -www \
+				-cert /tmp/service.pem -key /tmp/service.key
+		fi
+		[ "$service" != 198.51.100.11:22 ] || continue
+		lab_firewall -A FORWARD -p tcp -s "$origin" -d "$ip" --dport "$port" \
+			-m policy --dir out --pol ipsec --mode tunnel -j ACCEPT
+		lab_firewall -A FORWARD -p tcp -s "$ip" --sport "$port" -d "$origin" \
+			-m policy --dir in --pol ipsec --mode tunnel -m conntrack --ctstate ESTABLISHED -j ACCEPT
+	done
+	docker exec "$server" sh -ec '
+		for i in $(seq 1 50); do
+			if ss -lnt | grep -q "198.51.100.11:22 " && ss -lnt | grep -q "192.0.2.10:22 "; then exit 0; fi
+			sleep .1
+		done
+		exit 1'
+}
+tcp_service() {
+	docker exec "$allowed" sh -ec '
+		printf "GET / HTTP/1.0\r\n\r\n" | timeout 6 openssl s_client -quiet \
+			-connect "$1:$2" -verify_ip "$1" -verify_return_error -CAfile /tmp/service.pem \
+			>/tmp/result 2>/tmp/tls.log || { cat /tmp/tls.log; exit 1; }
+		grep -q "^HTTP/1.0 200 " /tmp/result' sh "$1" "$2"
+	echo "verified TLS on $1:$2"
+}
+forward_drops() {
+	lab_firewall -vnxL FORWARD | awk '$1 == "Chain" && $2 == "FORWARD" && $4 == "DROP" {print $5}'
+}
+tcp_drop() {
+	before=$(forward_drops)
+	rc=0
+	docker exec "$1" timeout 2 bash -c 'exec 3<>/dev/tcp/$1/$2' bash "$2" "$3" || rc=$?
+	test "$rc" = 124
+	after=$(forward_drops)
+	test "$after" -gt "$before"
+	if [ "$1" = "$other" ]; then role=other; else role=allowed; fi
+	echo "confirmed TCP drop from $role to $2:$3"
+}
 addr() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 src=$(addr "$client")
 dst=$(addr "$server")
@@ -82,13 +190,13 @@ test -n "$dst"
 test "$src" != "$dst"
 if [ "$routed" = 1 ]; then
 	# All traffic remains on two isolated bridges. The gateway may only
-	# forward ICMP protected by a matching IPsec tunnel, in both directions.
+	# forward designated traffic protected by a matching IPsec tunnel, in both directions.
 	lab_firewall -P FORWARD DROP
 	docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated "$network-lan" >/dev/null
 	lan=$network-lan
 	docker network connect "$lan" "$client"
 	gw=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$lan\").IPAddress}}" "$client")
-	allowed=$(docker run --rm -d --network "$lan" --cap-add NET_ADMIN "$image" sleep 180)
+	allowed=$(docker run --rm -d --network "$lan" --cap-add NET_ADMIN "$service_image" sleep 180)
 	other=$(docker run --rm -d --network "$lan" --cap-add NET_ADMIN "$image" sleep 180)
 	origin=$(addr "$allowed")
 	test -n "$gw"
@@ -97,8 +205,12 @@ if [ "$routed" = 1 ]; then
 		docker exec "$node" ip route add "$dst/32" via "$gw"
 	done
 	docker exec "$server" ip route add "$origin/32" via "$src"
-	lab_firewall -A FORWARD -p icmp -s "$origin" -d "$dst" -m policy --dir out --pol ipsec --mode tunnel -j ACCEPT
-	lab_firewall -A FORWARD -p icmp -s "$dst" -d "$origin" -m policy --dir in --pol ipsec --mode tunnel -j ACCEPT
+	if [ "$mode" = eap-gateway-tcp-static ]; then
+		setup_tcp
+	else
+		lab_firewall -A FORWARD -p icmp -s "$origin" -d "$dst" -m policy --dir out --pol ipsec --mode tunnel -j ACCEPT
+		lab_firewall -A FORWARD -p icmp -s "$dst" -d "$origin" -m policy --dir in --pol ipsec --mode tunnel -j ACCEPT
+	fi
 elif [ "${mode#eap-gateway}" != "$mode" ]; then
 	origin=192.0.2.2
 fi
@@ -182,13 +294,13 @@ eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*|eap-*-static|eap-static|ea
 esac
 fi
 configure() {
-	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" "$origin" "$dst" <<'PEER'
+	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" "$origin" "$dst" "$vip" <<'PEER'
 mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
 completion_setting=
 case "$5" in
-eap-static|eap-redirect-static|eap-gateway-static|eap-redirect-denied) completion_setting="lab_static = yes" ;;
+eap-static|eap-*-static|eap-redirect-denied) completion_setting="lab_static = yes" ;;
 eap-short)
 	if [ "$3" = client ]; then completion_setting="lab_static = yes"
 	else completion_setting="test_short = yes"; fi ;;
@@ -238,6 +350,42 @@ if [ -n "$7" ]; then
 		remote_ts=$7/32[1]
 	fi
 fi
+case "$5" in
+eap-gateway-tcp-*)
+	services="192.0.2.10:22,192.0.2.10:443,198.51.100.11:443"
+	endpoints="198.51.100.11/32[6/443],192.0.2.10/32[6/22],192.0.2.10/32[6/443]"
+	if [ "$3" = client ]; then
+		local_ts=$7/32[6]
+		remote_ts=$endpoints
+		case "$5" in
+		eap-gateway-tcp-extra) remote_ts="$endpoints,198.51.100.11/32[6/22]" ;;
+		eap-gateway-tcp-missing) remote_ts="192.0.2.10/32[6/22]" ;;
+		eap-gateway-tcp-wrong) remote_ts="198.51.100.11/32[6/22],192.0.2.10/32[6/22],192.0.2.10/32[6/443]" ;;
+		eap-gateway-tcp-range) remote_ts="198.51.100.11/32[6/440-443],192.0.2.10/32[6/22],192.0.2.10/32[6/443]" ;;
+		eap-gateway-tcp-duplicate) services="192.0.2.10:22,192.0.2.10:22,198.51.100.11:443" ;;
+		eap-gateway-tcp-protocol) local_ts=$7/32 ;;
+		eap-gateway-tcp-invalid) services="192.0.2.10:65536,192.0.2.10:443,198.51.100.11:443" ;;
+		esac
+		gateway_settings="mode = gateway
+      gateway_source = $7
+      gateway_tcp = $services"
+	else
+		local_ts=$endpoints
+		remote_ts=$7/32[6]
+	fi ;;
+esac
+vip_setting=
+if [ -n "$9" ]; then
+	case "$3" in
+	client)
+		vip_setting="vips = 0.0.0.0"
+		local_ts="dynamic[1]" ;;
+	server)
+		vip_setting="pools = clients"
+		remote_ts="dynamic[1]"
+		ip route add "$9/32" via "$2" ;;
+	esac
+fi
 cat >/etc/strongswan.conf <<CONF
 swanctl {
   load = $plugins
@@ -264,6 +412,7 @@ cat >/etc/swanctl/swanctl.conf <<CONF
 connections {
   oc-host {
     version = 2
+    $vip_setting
     local_addrs = $1
     remote_addrs = $2
     proposals = aes256-sha256-curve25519
@@ -288,6 +437,15 @@ connections {
   }
 }
 CONF
+if [ -n "$9" ] && [ "$3" = server ]; then
+	cat >>/etc/swanctl/swanctl.conf <<CONF
+pools {
+  clients {
+    addrs = $9/32
+  }
+}
+CONF
+fi
 if [ "$3" = client ] && { [ -n "$login_setting" ] || [ "$5" = eap-login-off ]; } && [ "$5" != eap-login-missing ]; then
 	remote=server.example
 	value=0x66697874757265263c34323e
@@ -369,7 +527,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
 	case "$mode" in
-	eap-forward4|eap-forward6|eap-gateway-host|eap-gateway-wide|eap-gateway-dst)
+	eap-forward4|eap-forward6|eap-gateway-host|eap-gateway-wide|eap-gateway-dst|eap-gateway-tcp-*)
 		docker exec "$client" grep -F 'OpenConnect network policy refused' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
 		test "$(docker exec "$client" cat /proc/sys/net/ipv4/ip_forward)" = "$forward4"
@@ -446,6 +604,10 @@ if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ] || [ "$mode" = eap-redir
 	echo 'PASS untrusted peer'
 	exit 0
 fi
+if [ -n "$vip" ]; then
+	before=$(docker exec "$client" ip -o -4 addr show to "$vip/32")
+	test -z "$before"
+fi
 if ! oc negotiate oc-host oc-data; then
 	for node in "$client" "$server"; do docker exec "$node" tail -n 25 /tmp/ike.log; done
 	exit 1
@@ -477,7 +639,16 @@ expect_drop() {
 	printf '%s\n' "$rules" | grep -Eq "^Chain FORWARD .*DROP $2 packets?,"
 	test "$(printf '%s\n' "$rules" | grep -Ec '^ +3 +[0-9]+ +ACCEPT .*policy match dir (in|out) pol ipsec mode tunnel')" = 2
 }
-if [ "$routed" = 1 ]; then
+if [ "$mode" = eap-gateway-tcp-static ]; then
+	clone_fixture
+	tcp_service 192.0.2.10 443
+	tcp_service 198.51.100.11 443
+	tcp_drop "$allowed" 198.51.100.11 22
+	tcp_drop "$other" 192.0.2.10 443
+elif [ -n "$vip" ]; then
+	docker exec "$client" ip -o -4 addr show to "$vip/32" | grep -F "inet $vip/"
+	docker exec "$client" ping -I "$vip" -n -c 3 -i .2 -W 2 "$dst"
+elif [ "$routed" = 1 ]; then
 	docker exec "$allowed" ping -n -c 3 -i .2 -W 2 "$dst"
 	expect_drop "$other" 1
 else
@@ -488,10 +659,21 @@ for node in "$client" "$server"; do
 	printf '%s\n' "$stats"
 	printf '%s\n' "$stats" | grep -q 'oc-host: .*ESTABLISHED, IKEv2'
 	printf '%s\n' "$stats" | grep -q 'oc-data: .*INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128'
-	if [ "$routed" = 1 ]; then
+	if [ "$mode" = eap-gateway-tcp-static ]; then
+		printf '%s\n' "$stats" | grep -Fq "$origin/32[6]"
+		printf '%s\n' "$stats" | awk '/^ +(local|remote) +[0-9]/ { n += NF - 1 } END { exit n != 4 }'
+		for service in '192.0.2.10/32[6/22]' '192.0.2.10/32[6/443]' '198.51.100.11/32[6/443]'; do
+			printf '%s\n' "$stats" | grep -Fq "$service"
+		done
+		for direction in in out; do
+			printf '%s\n' "$stats" | grep -Eq "^ +$direction +.* +[1-9][0-9]+ packets"
+		done
+		continue
+	fi
+	if [ "$routed" = 1 ] || [ -n "$vip" ]; then
 		side=local
 		if [ "$node" = "$server" ]; then side=remote; fi
-		printf '%s\n' "$stats" | awk -v side="$side" -v ip="$origin" '
+		printf '%s\n' "$stats" | awk -v side="$side" -v ip="${vip:-$origin}" '
 			$1 == side && ($2 == ip "/32[icmp]" || $2 == ip "/32[1]") { found=1 }
 			END { exit !found }'
 	fi
@@ -500,12 +682,22 @@ for node in "$client" "$server"; do
 	done
 done
 oc release oc-host
+if [ -n "$vip" ]; then
+	for i in $(seq 1 50); do
+		after=$(docker exec "$client" ip -o -4 addr show to "$vip/32")
+		[ -n "$after" ] || break
+		sleep .1
+	done
+	test -z "$after"
+fi
 for node in "$client" "$server"; do
 	after=$(sas "$node")
 	test -z "$after"
 	empty_sad "$node"
 done
-if [ "$routed" = 1 ]; then
+if [ "$mode" = eap-gateway-tcp-static ]; then
+	tcp_drop "$allowed" 192.0.2.10 443
+elif [ "$routed" = 1 ]; then
 	expect_drop "$allowed" 2
 fi
 echo "PASS IPsec $mode"
@@ -513,10 +705,20 @@ echo "PASS IPsec $mode"
 if [ "${2-}" = --eap ]; then
 	scenario eap-static
 	scenario eap-redirect-static
+	scenario eap-vip-static
+	scenario eap-redirect-vip-static
 	scenario eap-redirect-denied
 	scenario eap-short
 	scenario eap-pushed
 	scenario eap-gateway-static
+	scenario eap-gateway-tcp-static
+	scenario eap-gateway-tcp-extra
+	scenario eap-gateway-tcp-missing
+	scenario eap-gateway-tcp-wrong
+	scenario eap-gateway-tcp-range
+	scenario eap-gateway-tcp-duplicate
+	scenario eap-gateway-tcp-protocol
+	scenario eap-gateway-tcp-invalid
 	scenario eap-gateway
 	scenario eap-gateway-host
 	scenario eap-gateway-wide

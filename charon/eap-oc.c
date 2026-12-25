@@ -122,9 +122,9 @@ static bool forwarding_off(const char *directory)
 	return ok;
 }
 
-/* The initial gateway mode supports one explicitly configured IPv4 pair.
- * Never reinterpret a host-only or dynamic virtual IP as a LAN selector. */
-static bool single_address(child_cfg_t *child, bool local, struct in_addr address)
+/* Never reinterpret a host-only or dynamic virtual IP as a LAN selector. */
+static bool single_address(child_cfg_t *child, bool local, struct in_addr address,
+			   uint8_t protocol)
 {
 	linked_list_t *list = child->get_traffic_selectors(child, local, NULL);
 	traffic_selector_t *ts;
@@ -133,11 +133,87 @@ static bool single_address(child_cfg_t *child, bool local, struct in_addr addres
 	if (!list)
 		return FALSE;
 	if (list->get_count(list) == 1 && list->get_first(list, (void **)&ts) == SUCCESS &&
-	    !ts->is_dynamic(ts) && ts->get_type(ts) == TS_IPV4_ADDR_RANGE) {
+	    !ts->is_dynamic(ts) && ts->get_type(ts) == TS_IPV4_ADDR_RANGE &&
+	    ts->get_protocol(ts) == protocol) {
 		chunk_t expected = chunk_from_thing(address);
 		ok = chunk_equals(ts->get_from_address(ts), expected) &&
 		     chunk_equals(ts->get_to_address(ts), expected);
 	}
+	list->destroy_offset(list, offsetof(traffic_selector_t, destroy));
+	return ok;
+}
+
+/* Each configured service must map to one exact remote selector. Keep
+ * the address and port together, never take their Cartesian product. */
+static bool tcp_services(child_cfg_t *child, struct in_addr src, const char *services)
+{
+	linked_list_t *list = child->get_traffic_selectors(child, FALSE, NULL);
+	traffic_selector_t *ts;
+	enumerator_t *iter;
+	struct service {
+		struct in_addr address;
+		uint16_t port;
+		bool matched;
+	} allowed[64] = { 0 };
+	size_t count = 0, matched = 0;
+	bool ok = FALSE;
+
+	if (!list)
+		return FALSE;
+	do {
+		const char *sep = strchr(services, ':');
+		char host[INET_ADDRSTRLEN];
+		unsigned port = 0;
+
+		if (count == countof(allowed) || !sep || sep == services ||
+		    (size_t)(sep - services) >= sizeof(host))
+			goto done;
+		memcpy(host, services, sep - services);
+		host[sep - services] = 0;
+		if (inet_pton(AF_INET, host, &allowed[count].address) != 1 ||
+		    !allowed[count].address.s_addr || allowed[count].address.s_addr == src.s_addr)
+			goto done;
+		services = sep + 1;
+		if (*services < '1' || *services > '9')
+			goto done;
+		while (*services >= '0' && *services <= '9') {
+			port = port * 10 + (*services++ - '0');
+			if (port > UINT16_MAX)
+				goto done;
+		}
+		allowed[count].port = port;
+		for (size_t i = 0; i < count; i++)
+			if (allowed[i].address.s_addr == allowed[count].address.s_addr &&
+			    allowed[i].port == port)
+				goto done;
+		count++;
+		if (!*services)
+			break;
+		if (*services++ != ',')
+			goto done;
+	} while (TRUE);
+	if (list->get_count(list) != count)
+		goto done;
+	iter = list->create_enumerator(list);
+	while (iter->enumerate(iter, &ts)) {
+		if (ts->is_dynamic(ts) || ts->get_type(ts) != TS_IPV4_ADDR_RANGE ||
+		    ts->get_protocol(ts) != IPPROTO_TCP ||
+		    ts->get_from_port(ts) != ts->get_to_port(ts))
+			break;
+		for (size_t i = 0; i < count; i++) {
+			chunk_t ip = chunk_from_thing(allowed[i].address);
+			if (!allowed[i].matched && allowed[i].port == ts->get_from_port(ts) &&
+			    chunk_equals(ts->get_from_address(ts), ip) &&
+			    chunk_equals(ts->get_to_address(ts), ip)) {
+				allowed[i].matched = TRUE;
+				matched++;
+				break;
+			}
+		}
+	}
+	iter->destroy(iter);
+	ok = matched == count;
+done:
 	list->destroy_offset(list, offsetof(traffic_selector_t, destroy));
 	return ok;
 }
@@ -148,21 +224,27 @@ static bool gateway_policy(ike_sa_t *sa)
 	child_cfg_t *child;
 	enumerator_t *configs;
 	struct in_addr src, dst;
-	char *source, *destination;
+	char *source, *destination, *services;
 	bool ok = FALSE;
 
 	source = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.gateway_source",
 				       NULL, lib->ns);
 	destination = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.gateway_destination",
 					    NULL, lib->ns);
-	if (!peer || !source || !destination || inet_pton(AF_INET, source, &src) != 1 ||
-	    inet_pton(AF_INET, destination, &dst) != 1 || !src.s_addr || !dst.s_addr ||
-	    src.s_addr == dst.s_addr)
+	services = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.gateway_tcp",
+					 NULL, lib->ns);
+	if (!peer || !source || (!!destination == !!services) ||
+	    inet_pton(AF_INET, source, &src) != 1 || !src.s_addr)
+		return FALSE;
+	if (destination && (inet_pton(AF_INET, destination, &dst) != 1 ||
+			    !dst.s_addr || src.s_addr == dst.s_addr))
 		return FALSE;
 	configs = peer->create_child_cfg_enumerator(peer);
 	if (configs->enumerate(configs, &child)) {
 		ok = child->get_mode(child) == MODE_TUNNEL &&
-		     single_address(child, TRUE, src) && single_address(child, FALSE, dst) &&
+		     single_address(child, TRUE, src, services ? IPPROTO_TCP : IPPROTO_ICMP) &&
+		     (services ? tcp_services(child, src, services) :
+				 single_address(child, FALSE, dst, IPPROTO_ICMP)) &&
 		     !configs->enumerate(configs, &child);
 	}
 	configs->destroy(configs);

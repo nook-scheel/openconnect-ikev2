@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+# Offline Ubuntu 24.04 amd64 fixture. Stage only package binaries and the
+# runtime libraries missing from the matching Ubuntu lab image. No /etc,
+# host keys, SSH agent, home directories or host network are mounted.
+set -eu
+. /etc/os-release
+test "$ID:$VERSION_ID:$(uname -m)" = ubuntu:24.04:x86_64
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+mkdir "$dir/bin" "$dir/lib"
+for binary in /usr/bin/git /usr/bin/ssh /usr/bin/ssh-keygen /usr/sbin/sshd; do
+	cp -L "$binary" "$dir/bin/"
+done
+for lib in libgssapi_krb5.so.2 libk5crypto.so.3 libkeyutils.so.1 libkrb5.so.3 libkrb5support.so.0 libwrap.so.0; do
+	cp -L "/usr/lib/x86_64-linux-gnu/$lib" "$dir/lib/"
+done
+cat >"$dir/Dockerfile" <<'DOCKER'
+FROM oc-ike6-dev:local
+COPY bin/ /usr/bin/
+COPY lib/ /usr/local/lib/
+RUN ldconfig && git --version && ssh -V && sshd -V && \
+    mkdir -p -m 755 /run/sshd && \
+    useradd --system --no-create-home --home-dir /run/sshd --shell /usr/sbin/nologin sshd && \
+    useradd -m -p '*' -s /bin/sh git
+DOCKER
+docker build --network none -t oc-ike6-git:local "$dir"
