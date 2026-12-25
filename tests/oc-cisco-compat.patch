@@ -184,7 +184,30 @@
  			if (auth_method != AUTH_DS)
 --- a/src/libcharon/sa/ikev2/tasks/ike_auth.c
 +++ b/src/libcharon/sa/ikev2/tasks/ike_auth.c
-@@ -1784,6 +1784,14 @@
+@@ -1334,6 +1334,22 @@
+ 				this->other_auth = NULL;
+ 				break;
+ 			case NEED_MORE:
++				/* lab: redirect mid-EAP like Cisco ASA load balancing does */
++				if (this->ike_sa->supports_extension(this->ike_sa,
++													 EXT_IKE_REDIRECTION) &&
++					charon->redirect->redirect_on_auth(charon->redirect,
++											   this->ike_sa, &gateway))
++				{
++					chunk_t data;
++
++					DBG1(DBG_IKE, "redirecting peer to %Y", gateway);
++					data = redirect_data_create(gateway, chunk_empty);
++					message->add_notify(message, FALSE, REDIRECT, data);
++					gateway->destroy(gateway);
++					chunk_free(&data);
++					this->ike_sa->set_condition(this->ike_sa,
++												COND_REDIRECTED, TRUE);
++				}
+ 				break;
+ 			default:
+ 				if (message->get_payload(message, PLV2_EAP))
+@@ -1784,6 +1800,14 @@
  	}
  	if (this->expect_another_auth || this->do_another_auth || this->my_auth)
  	{
