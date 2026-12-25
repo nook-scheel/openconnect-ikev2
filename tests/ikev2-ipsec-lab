@@ -13,7 +13,7 @@ routed=0
 static=0
 vip=
 case "$mode" in
-eap-vip-static|eap-redirect-vip-static) vip=192.0.2.77 ;;
+eap-app-vip-static|eap-vip-static|eap-redirect-vip-static) vip=192.0.2.77 ;;
 esac
 case "$mode" in
 gateway|eap-gateway-static|eap-gateway-tcp-static) routed=1 ;;
@@ -338,6 +338,8 @@ local_id=$3.example
 remote_id=$4.example
 eap_identity=
 secret_id=client.example
+send_app_info=no
+if [ "$5" = eap-app-vip-static ]; then send_app_info=yes; fi
 test_main=no
 tunnel_group=LabGroup
 case "$5" in
@@ -459,6 +461,7 @@ charon {
       test_delay = $delay
       test_group = $test_group
       test_main = $test_main
+      send_app_info = $send_app_info
       tunnel_group = $tunnel_group
       username = example
       $gateway_settings
@@ -710,6 +713,10 @@ if [ "$mode" = eap-delay-static ]; then
 fi
 if [ "$static" = 1 ]; then
 	case "$mode" in
+	eap-app-vip-static)
+		docker exec "$server" grep -F 'Test peer verified OpenConnect application information with IPv4 request' /tmp/ike.log ;;
+	eap-vip-static|eap-redirect-vip-static)
+		docker exec "$server" grep -F 'Test peer verified IPv4 request without application information' /tmp/ike.log ;;
 	eap-keyid-static)
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
 	eap-id-static|eap-gateway-tcp-static)
@@ -848,6 +855,7 @@ echo "PASS IPsec $mode"
 if [ "${2-}" = --eap ]; then
 	scenario eap-static
 	scenario eap-redirect-static
+	scenario eap-app-vip-static
 	scenario eap-vip-static
 	scenario eap-redirect-vip-static
 	scenario eap-redirect-denied

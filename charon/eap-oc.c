@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Experimental strongSwan adapter. Isolated lab credentials only. */
 #include <daemon.h>
+#include <encoding/payloads/cp_payload.h>
+#include <encoding/payloads/configuration_attribute.h>
 #include <sa/eap/eap_method.h>
 #include <encoding/payloads/eap_payload.h>
 #include "../eap-anyconnect.h"
@@ -320,15 +322,14 @@ done:
 
 /* The bus is process-wide. Other authentication methods, including the
  * standard certificate-only profiles, do not belong to this plugin. */
-static bool our_gateway(ike_sa_t *sa)
+static bool our_method(ike_sa_t *sa)
 {
 	peer_cfg_t *peer = sa ? sa->get_peer_cfg(sa) : NULL;
 	auth_cfg_t *auth;
 	enumerator_t *rounds;
 	bool found = FALSE;
 
-	if (!peer || !streq(lib->settings->get_str(lib->settings,
-			  "%s.plugins.eap-oc.mode", "host", lib->ns), "gateway"))
+	if (!peer)
 		return FALSE;
 	rounds = peer->create_auth_cfg_enumerator(peer, TRUE);
 	while (rounds->enumerate(rounds, &auth)) {
@@ -341,6 +342,47 @@ static bool our_gateway(ike_sa_t *sa)
 	}
 	rounds->destroy(rounds);
 	return found;
+}
+
+static bool our_gateway(ike_sa_t *sa)
+{
+	return streq(lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.mode",
+					  "host", lib->ns), "gateway") && our_method(sa);
+}
+
+/* RFC 7296 section 3.15.1. Only add our own application information to
+ * an existing initial configuration request, before charon encrypts it. */
+static bool application_info(listener_t *listener, ike_sa_t *sa, message_t *msg,
+			     bool incoming, bool plain)
+{
+	cp_payload_t *cp;
+	configuration_attribute_t *attr;
+	enumerator_t *it;
+	bool present = FALSE;
+
+	if (incoming || !plain || !msg->get_request(msg) ||
+	    msg->get_exchange_type(msg) != IKE_AUTH ||
+	    !msg->get_payload(msg, PLV2_ID_INITIATOR) ||
+	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.send_app_info",
+				     FALSE, lib->ns) || !our_method(sa))
+		return TRUE;
+	cp = (cp_payload_t *)msg->get_payload(msg, PLV2_CONFIGURATION);
+	if (!cp || cp->get_type(cp) != CFG_REQUEST)
+		return TRUE;
+	it = cp->create_attribute_enumerator(cp);
+	while (it->enumerate(it, &attr)) {
+		if (attr->get_type(attr) == APPLICATION_VERSION) {
+			present = TRUE;
+			break;
+		}
+	}
+	it->destroy(it);
+	if (!present) {
+		attr = configuration_attribute_create_chunk(PLV2_CONFIGURATION_ATTRIBUTE,
+				APPLICATION_VERSION, chunk_from_str("OpenConnect (IKEv2)"));
+		cp->add_attribute(cp, attr);
+	}
+	return TRUE;
 }
 
 static bool check_negotiated(listener_t *listener, ike_sa_t *sa, child_sa_t *child,
@@ -366,7 +408,7 @@ static bool check_negotiated(listener_t *listener, ike_sa_t *sa, child_sa_t *chi
 	return TRUE;
 }
 
-static listener_t gateway_listener = { .narrow = check_negotiated };
+static listener_t gateway_listener = { .narrow = check_negotiated, .message = application_info };
 
 /* A redirect changes the destination address, never the trusted identity.
  * Require a completed public-key authentication round for that identity. */
@@ -771,6 +813,8 @@ static void close_plugin(plugin_t *plugin)
 {
 #ifndef OC_TEST_RESPONDER
 	charon->bus->remove_listener(charon->bus, &gateway_listener);
+#else
+	charon->bus->remove_listener(charon->bus, &test_listener);
 #endif
 	lib->set(lib, "oc-eap-bind-v1", NULL);
 	free(plugin);
@@ -786,6 +830,8 @@ PLUGIN_DEFINE(eap_oc)
 	if (plugin) {
 #ifndef OC_TEST_RESPONDER
 		charon->bus->add_listener(charon->bus, &gateway_listener);
+#else
+		charon->bus->add_listener(charon->bus, &test_listener);
 #endif
 		plugin->get_name = plugin_name;
 		plugin->get_features = features;

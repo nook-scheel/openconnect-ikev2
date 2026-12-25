@@ -238,3 +238,38 @@ static bool register_redirect(plugin_t *plugin, plugin_feature_t *feature,
 		charon->redirect->remove_provider(charon->redirect, &provider);
 	return TRUE;
 }
+
+/* Check the received CP independently of the sender's log. */
+static bool inspect_request(listener_t *listener, ike_sa_t *sa, message_t *msg,
+			    bool incoming, bool plain)
+{
+	cp_payload_t *cp;
+	configuration_attribute_t *attr;
+	enumerator_t *it;
+	unsigned versions = 0, addresses = 0;
+	bool valid = FALSE;
+
+	if (!incoming || !plain || !msg->get_request(msg) ||
+	    msg->get_exchange_type(msg) != IKE_AUTH)
+		return TRUE;
+	cp = (cp_payload_t *)msg->get_payload(msg, PLV2_CONFIGURATION);
+	if (!cp || cp->get_type(cp) != CFG_REQUEST)
+		return TRUE;
+	it = cp->create_attribute_enumerator(cp);
+	while (it->enumerate(it, &attr)) {
+		if (attr->get_type(attr) == APPLICATION_VERSION) {
+			versions++;
+			valid = chunk_equals(attr->get_chunk(attr), chunk_from_str("OpenConnect (IKEv2)"));
+		}
+		if (attr->get_type(attr) == INTERNAL_IP4_ADDRESS)
+			addresses++;
+	}
+	it->destroy(it);
+	if (addresses == 1 && versions == 1 && valid)
+		DBG1(DBG_IKE, "Test peer verified OpenConnect application information with IPv4 request");
+	if (addresses == 1 && versions == 0)
+		DBG1(DBG_IKE, "Test peer verified IPv4 request without application information");
+	return TRUE;
+}
+
+static listener_t test_listener = { .message = inspect_request };
