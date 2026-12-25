@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: LGPL-2.1-only
-# Two disposable peers, one isolated Docker bridge. No host routing or VPN files.
+# Disposable peers, one isolated Docker bridge. No host routing or VPN files.
 set -eu
 binary=$(realpath "${1:?pass the Linux openconnect executable}")
 test -x "$binary"
@@ -11,8 +11,9 @@ mode=$1
 network=oc-ipsec-$$-$mode
 client=
 server=
+frontend=
 cleanup() {
-	for node in "$client" "$server"; do
+	for node in "$client" "$server" "$frontend"; do
 		[ -n "$node" ] || continue
 		docker rm -f "$node" >/dev/null || true
 	done
@@ -30,6 +31,9 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	dir=$(dirname "$binary")
 	test -f "$dir/oc-peer.so"
 	test -f "$dir/oc-responder.so"
+	case "$mode" in
+	eap-redirect*) frontend=$(peer -v "$dir/oc-responder.so:$plugin:ro") ;;
+	esac
 	server=$(peer -v "$dir/oc-responder.so:$plugin:ro")
 	client=$(peer -v "$binary:/opt/oc:ro" -v "$dir/oc-peer.so:$plugin:ro")
 else
@@ -59,7 +63,7 @@ pin() {
 	docker exec "$1" cat /etc/swanctl/x509/local.pem |
 		docker exec -i "$2" sh -ec 'cat >/etc/swanctl/x509/peer.pem; test -s /etc/swanctl/x509/peer.pem'
 }
-if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ]; then
+if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ] || [ "$mode" = eap-redirect-bad ]; then
 	# Same DNS identity as the server, independently generated key.
 	docker exec "$client" sh -ec '
 		umask 077
@@ -112,7 +116,7 @@ if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
 fi
 configure() {
-	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" <<'PEER'
+	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" "$mode" "${6-}" <<'PEER'
 mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
@@ -139,6 +143,7 @@ charon {
   plugins {
     eap-oc {
       profile = DC
+      test_redirect = $6
     }
     vici {
       socket = unix:///run/openconnect/charon.vici
@@ -184,7 +189,15 @@ PEER
 		swanctl --load-all --uri unix:///run/openconnect/charon.vici'
 }
 configure "$server" "$dst" "$src" server client
-configure "$client" "$src" "$dst" client server
+entry=$dst
+if [ -n "$frontend" ]; then
+	entry=$(addr "$frontend")
+	test -n "$entry"
+	test "$entry" != "$dst"
+	cert "$frontend" entry
+	configure "$frontend" "$entry" "$src" entry client "$dst"
+fi
+configure "$client" "$src" "$entry" client server
 oc() { docker exec "$client" /opt/oc --ikev2 "$@"; }
 sas() { docker exec "$1" swanctl --list-sas --uri unix:///run/openconnect/charon.vici; }
 if oc negotiate oc-host oc-absent; then exit 1; fi
@@ -193,7 +206,7 @@ empty_sad() {
 	count=$(docker exec "$1" ip xfrm state count)
 	printf '%s\n' "$count" | grep -Eq 'SAD count 0$'
 }
-if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ]; then
+if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
 		docker exec "$node" grep -E 'OC plugin|OpenConnect|authentication of|signal|failed' /tmp/ike.log
@@ -201,30 +214,44 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ]; then
 		result=$(sas "$node")
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
+	if [ "$mode" = eap-host ]; then
+		docker exec "$client" grep -F 'OpenConnect profile does not match IKE server identity' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
+		echo 'PASS profile mismatch before init'
+		exit 0
+	fi
+	if [ -n "$frontend" ]; then
+		docker exec "$frontend" grep -F 'Test peer requested an IKE redirect' /tmp/ike.log
+		docker exec "$client" grep -F 'OpenConnect verified profile identity after IKE redirect' /tmp/ike.log
+		empty_sad "$frontend"
+	fi
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap) expected='OpenConnect matched client certificate and key' ;;
+	eap|eap-redirect) expected='OpenConnect matched client certificate and key' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
 	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
 	eap-filter) expected='OpenConnect certificate selection refused' ;;
-	eap-host) expected='OpenConnect profile does not match IKE server identity' ;;
 	*) exit 1 ;;
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
-	if [ "$mode" != eap ]; then
+	if [ "$mode" != eap ] && [ "$mode" != eap-redirect ]; then
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
 	fi
 	echo "PASS $mode certificate challenge"
 	exit 0
 fi
-if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ]; then
+if [ "$mode" = mismatch ] || [ "$mode" = eap-mismatch ] || [ "$mode" = eap-redirect-bad ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	docker exec "$client" grep -F 'signature validation failed' /tmp/ike.log
 	docker exec "$client" grep -F 'N(AUTH_FAILED)' /tmp/ike.log
-	if [ "$mode" = eap-mismatch ]; then
+	if [ "$mode" = eap-mismatch ] || [ "$mode" = eap-redirect-bad ]; then
 		docker exec "$client" grep -F 'loaded plugins:' /tmp/ike.log | grep -w eap-oc
 		docker exec "$client" sh -ec 'if grep -F "OC plugin processing EAP request" /tmp/ike.log; then exit 1; fi'
+	fi
+	if [ -n "$frontend" ]; then
+		docker exec "$frontend" grep -F 'Test peer requested an IKE redirect' /tmp/ike.log
+		empty_sad "$frontend"
 	fi
 	empty_sad "$client"
 	result=$(sas "$client")
@@ -260,6 +287,8 @@ echo 'PASS IPsec'
 )
 if [ "${2-}" = --eap ]; then
 	scenario eap-mismatch
+	scenario eap-redirect
+	scenario eap-redirect-bad
 	scenario eap-filter
 	scenario eap-host
 	scenario eap-ambiguous

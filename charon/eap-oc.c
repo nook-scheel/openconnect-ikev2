@@ -11,6 +11,11 @@ struct method {
 	eap_method_t public;
 	struct oc_eap_ac exchange;
 	certificate_t *leaf;
+#ifndef OC_TEST_RESPONDER
+	struct ikev2_cert_filter filter;
+	identification_t *server;
+	uint32_t sa_id;
+#endif
 	uint8_t id;
 };
 
@@ -47,43 +52,79 @@ static void dispose(eap_method_t *method)
 	struct method *m = (struct method *)method;
 	if (m->leaf)
 		m->leaf->destroy(m->leaf);
+#ifndef OC_TEST_RESPONDER
+	ikev2_filter_clear(&m->filter);
+	DESTROY_IF(m->server);
+#endif
 	free(m);
 }
 
 #ifdef OC_TEST_RESPONDER
 #include "../tests/oc-eap-responder.h"
 #else
-/* Read identities from the active IKE SA, never from a challenge or AAA
- * override. Only locally configured profile names may select a certificate. */
-static certificate_t *select_leaf(void)
+/* A redirect changes the destination address, never the trusted identity.
+ * Require a completed public-key authentication round for that identity. */
+static bool authenticated_server(ike_sa_t *sa, identification_t *server)
 {
-	struct ikev2_cert_filter filter = { 0 };
-	ike_sa_t *sa = charon->bus->get_sa(charon->bus);
-	identification_t *server, *client;
-	char *name, *host = NULL;
-	certificate_t *cert, *leaf = NULL;
-	enumerator_t *certs;
-	chunk_t fqdn;
+	enumerator_t *rounds = sa->create_auth_cfg_enumerator(sa, FALSE);
+	auth_cfg_t *cfg;
+	bool ok = FALSE;
 
-	if (!sa)
-		return NULL;
-	server = sa->get_other_id(sa);
-	client = sa->get_my_id(sa);
-	if (!server || !client || server->get_type(server) != ID_FQDN ||
-	    client->get_type(client) == ID_ANY)
-		return NULL;
+	while (rounds->enumerate(rounds, &cfg)) {
+		identification_t *id = cfg->get(cfg, AUTH_RULE_IDENTITY);
+		if (id && server->equals(server, id) &&
+		    (uintptr_t)cfg->get(cfg, AUTH_RULE_AUTH_CLASS) == AUTH_CLASS_PUBKEY &&
+		    cfg->get(cfg, AUTH_RULE_SUBJECT_CERT)) {
+			ok = TRUE;
+			break;
+		}
+	}
+	rounds->destroy(rounds);
+	return ok;
+}
+
+/* Bind the local profile once, before replying to hello. Never derive the
+ * profile name or the server identity from the EAP challenge. */
+static bool bind_profile(struct method *m, ike_sa_t *sa)
+{
+	identification_t *server = sa->get_other_id(sa);
+	char *name, *host = NULL;
+	chunk_t fqdn;
+	bool match;
+
+	if (!server || server->get_type(server) != ID_FQDN ||
+	    !authenticated_server(sa, server)) {
+		DBG1(DBG_IKE, "OpenConnect requires authenticated IKE server identity");
+		return FALSE;
+	}
 	name = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.profile",
 				      NULL, lib->ns);
 	if (!name || !*name || ikev2_profile_load("/etc/openconnect/profile.xml",
-						 name, &host, &filter) != 1)
-		goto done;
+						 name, &host, &m->filter) != 1)
+		return FALSE;
 	fqdn = server->get_encoding(server);
-	if (strlen(host) != fqdn.len || memchr(fqdn.ptr, 0, fqdn.len) ||
-	    strncasecmp(host, (char *)fqdn.ptr, fqdn.len)) {
+	match = fqdn.len && strlen(host) == fqdn.len && !memchr(fqdn.ptr, 0, fqdn.len) &&
+		!strncasecmp(host, (char *)fqdn.ptr, fqdn.len);
+	free(host);
+	if (!match) {
 		DBG1(DBG_IKE, "OpenConnect profile does not match IKE server identity");
-		goto done;
+		return FALSE;
 	}
+	m->sa_id = sa->get_unique_id(sa);
+	m->server = server->clone(server);
+	if (sa->get_redirected_from(sa))
+		DBG1(DBG_IKE, "OpenConnect verified profile identity after IKE redirect");
+	return m->server != NULL;
+}
 
+static certificate_t *select_leaf(ike_sa_t *sa, const struct ikev2_cert_filter *filter)
+{
+	identification_t *client = sa->get_my_id(sa);
+	certificate_t *cert, *leaf = NULL;
+	enumerator_t *certs;
+
+	if (!client || client->get_type(client) == ID_ANY)
+		return NULL;
 	certs = lib->credmgr->create_cert_enumerator(lib->credmgr, CERT_X509,
 						     KEY_ANY, client, FALSE);
 	while (certs->enumerate(certs, &cert)) {
@@ -99,7 +140,7 @@ static certificate_t *select_leaf(void)
 			leaf = NULL;
 			break;
 		}
-		rc = ikev2_cert_der(der.ptr, der.len, &filter);
+		rc = ikev2_cert_der(der.ptr, der.len, filter);
 		chunk_free(&der);
 		if (rc || (leaf && cert->equals(cert, leaf)))
 			continue;
@@ -112,9 +153,6 @@ static certificate_t *select_leaf(void)
 		leaf = cert->get_ref(cert);
 	}
 	certs->destroy(certs);
-done:
-	ikev2_filter_clear(&filter);
-	free(host);
 	return leaf;
 }
 
@@ -156,19 +194,24 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 				eap_payload_t **out)
 {
 	struct method *m = (struct method *)method;
+	ike_sa_t *sa = charon->bus->get_sa(charon->bus);
 	chunk_t data = in->get_data(in);
 	uint8_t payload[256];
 	int len;
 
 	DBG1(DBG_IKE, "OC plugin processing EAP request");
 	*out = NULL;
+	if (!sa || (!m->server && !bind_profile(m, sa)) ||
+	    m->sa_id != sa->get_unique_id(sa) ||
+	    !m->server->equals(m->server, sa->get_other_id(sa)))
+		return FAILED;
 	if (oc_eap_ac_request(&m->exchange, data.ptr, data.len))
 		return FAILED;
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event != OC_AGG_HELLO) {
 		if (m->exchange.agg.event == OC_AGG_CERTIFICATE) {
 			DBG1(DBG_IKE, "OpenConnect received certificate challenge");
-			m->leaf = select_leaf();
+			m->leaf = select_leaf(sa, &m->filter);
 			if (!m->leaf)
 				DBG1(DBG_IKE, "OpenConnect certificate selection refused");
 			else if (!matching_key(m->leaf))
@@ -216,6 +259,8 @@ static int features(plugin_t *plugin, plugin_feature_t **out)
 		PLUGIN_CALLBACK(eap_method_register, new_method),
 #ifdef OC_TEST_RESPONDER
 		PLUGIN_PROVIDE(EAP_SERVER_VENDOR, OC_AC_METHOD, OC_AC_PEN),
+		PLUGIN_CALLBACK(register_redirect, NULL),
+		PLUGIN_PROVIDE(CUSTOM, "oc-test-redirect"),
 #else
 		PLUGIN_PROVIDE(EAP_PEER_VENDOR, OC_AC_METHOD, OC_AC_PEN),
 #endif

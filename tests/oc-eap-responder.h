@@ -56,3 +56,43 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
 		"<client-cert-request/></config-auth>");
 }
+
+/* Only the optional third lab node is configured with a redirect target. */
+static bool redirect_init(redirect_provider_t *provider, ike_sa_t *sa,
+			  identification_t **gateway)
+{
+	char *ip = lib->settings->get_str(lib->settings,
+			"%s.plugins.eap-oc.test_redirect", NULL, lib->ns);
+	identification_t *target;
+
+	if (!ip || !*ip)
+		return FALSE;
+	target = identification_create_from_string(ip);
+	if (!target || target->get_type(target) != ID_IPV4_ADDR) {
+		DESTROY_IF(target);
+		return FALSE;
+	}
+	*gateway = target;
+	DBG1(DBG_IKE, "Test peer requested an IKE redirect");
+	return TRUE;
+}
+
+static bool redirect_auth(redirect_provider_t *provider, ike_sa_t *sa,
+			  identification_t **gateway)
+{
+	return FALSE;
+}
+
+static bool register_redirect(plugin_t *plugin, plugin_feature_t *feature,
+			      bool reg, void *data)
+{
+	static redirect_provider_t provider = {
+		.redirect_on_init = redirect_init,
+		.redirect_on_auth = redirect_auth,
+	};
+	if (reg)
+		charon->redirect->add_provider(charon->redirect, &provider);
+	else
+		charon->redirect->remove_provider(charon->redirect, &provider);
+	return TRUE;
+}
