@@ -26,7 +26,8 @@ static status_t initiate(eap_method_t *method, eap_payload_t **out)
 		ike_sa_t *sa = charon->bus->get_sa(charon->bus);
 		identification_t *id = sa ? sa->get_other_id(sa) : NULL;
 
-		if (!id || id->get_type(id) != ID_KEY_ID ||
+		/* AnyConnect marks the shared group with private ID type 201. */
+		if (!id || (id->get_type(id) != ID_KEY_ID && id->get_type(id) != 201) ||
 		    !chunk_equals(id->get_encoding(id), chunk_from_str("*$AnyConnectClient$*")))
 			return FAILED;
 		DBG1(DBG_IKE, "Test peer verified exact group ID bytes");
