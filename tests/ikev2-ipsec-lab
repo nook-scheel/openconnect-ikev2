@@ -517,13 +517,13 @@ connections {
     proposals = aes256-sha256-curve25519
     local {
       auth = $local_auth
-      id = $local_id
+      id = "$local_id"
       $eap_identity
       $local_cert
     }
     remote {
       auth = $remote_auth
-      id = $remote_id
+      id = "$remote_id"
       $remote_eap
       $peer_cert
     }
