@@ -182,3 +182,20 @@
  			is_compliant_cert(current_auth))
  		{
  			if (auth_method != AUTH_DS)
+--- a/src/libcharon/sa/ikev2/tasks/ike_auth.c
++++ b/src/libcharon/sa/ikev2/tasks/ike_auth.c
+@@ -1784,6 +1784,14 @@
+ 	}
+ 	if (this->expect_another_auth || this->do_another_auth || this->my_auth)
+ 	{
++		/* Cisco ASA redirects during EAP, not after it */
++		if (this->redirect_to && !this->expect_another_auth &&
++			lib->settings->get_bool(lib->settings,
++							"%s.plugins.eap-oc.cisco_client", FALSE, lib->ns))
++		{
++			this->ike_sa->handle_redirect(this->ike_sa, this->redirect_to);
++			return SUCCESS;
++		}
+ 		return NEED_MORE;
+ 	}
+ 	if (!update_cfg_candidates(this, TRUE))
