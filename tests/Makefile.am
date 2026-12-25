@@ -199,6 +199,14 @@ endif
 TESTS += $(C_TESTS)
 
 noinst_PROGRAMS = $(C_TESTS) serverhash
+if OPENCONNECT_GNUTLS
+noinst_PROGRAMS += certbundle
+certbundle_SOURCES = certbundle.c $(top_srcdir)/ikev2-cert.c
+certbundle_CFLAGS = -DOC_CHARON $(LIBXML2_CFLAGS) $(SSL_CFLAGS)
+certbundle_LDADD = $(LIBXML2_LIBS) $(SSL_LIBS) $(INTL_LIBS)
+TESTS += ikev2-bundle
+EXTRA_DIST += ikev2-bundle
+endif
 
 serverhash_SOURCES = serverhash.c
 serverhash_LDADD = ../libopenconnect.la $(SSL_LIBS)

@@ -13,6 +13,7 @@
 
 #ifdef OPENCONNECT_GNUTLS
 #include <gnutls/x509.h>
+#include <gnutls/pkcs7.h>
 #include <time.h>
 
 /* Require a single value for each selected O/OU field. */
@@ -49,8 +50,50 @@ static int match_eku(gnutls_x509_crt_t crt, const char *required)
 	}
 }
 
+/* Export the selected public leaf only. Do not copy opaque caller bytes
+ * into the response or append other certificates from the credential store. */
+static int export_bundle(gnutls_x509_crt_t crt, gnutls_datum_t original,
+			 struct ikev2_bundle *out)
+{
+	/* Seed with a certificates-only SignedData using id-data and absent
+	 * eContent (RFC 5652 section 5.2). A new GnuTLS container otherwise
+	 * defaults to id-digestedData on some versions. Same as the output of
+	 * openssl crl2pkcs7 -nocrl -outform DER with an empty [0] certificate set. */
+	unsigned char empty[] = {
+		0x30, 0x25, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
+		0x01, 0x07, 0x02, 0xa0, 0x18, 0x30, 0x16, 0x02, 0x01, 0x01,
+		0x31, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+		0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x00, 0x31, 0x00
+	};
+	gnutls_datum_t seed = { empty, sizeof(empty) };
+	gnutls_pkcs7_t p7;
+	gnutls_datum_t leaf = { 0 }, encoded = { 0 };
+	int rc = -1;
+
+	if (gnutls_pkcs7_init(&p7) < 0)
+		return -1;
+	if (gnutls_x509_crt_export2(crt, GNUTLS_X509_FMT_DER, &leaf) < 0 ||
+	    leaf.size != original.size || memcmp(leaf.data, original.data, leaf.size) ||
+	    gnutls_pkcs7_import(p7, &seed, GNUTLS_X509_FMT_DER) < 0 ||
+	    gnutls_pkcs7_set_crt(p7, crt) < 0 ||
+	    gnutls_pkcs7_export2(p7, GNUTLS_X509_FMT_DER, &encoded) < 0 ||
+	    !encoded.size || encoded.size > 65535)
+		goto done;
+	out->data = malloc(encoded.size);
+	if (!out->data)
+		goto done;
+	memcpy(out->data, encoded.data, encoded.size);
+	out->size = encoded.size;
+	rc = 0;
+done:
+	gnutls_free(leaf.data);
+	gnutls_free(encoded.data);
+	gnutls_pkcs7_deinit(p7);
+	return rc;
+}
+
 static int check_cert(gnutls_datum_t data, gnutls_x509_crt_fmt_t format,
-		      const struct ikev2_cert_filter *filter)
+		      const struct ikev2_cert_filter *filter, struct ikev2_bundle *out)
 {
 	gnutls_x509_crt_t crt;
 	const char *error = NULL;
@@ -78,6 +121,8 @@ static int check_cert(gnutls_datum_t data, gnutls_x509_crt_fmt_t format,
 		error = _("Client certificate does not match OU");
 	else if (!match_eku(crt, filter->eku))
 		error = _("Client certificate lacks a required extended key usage");
+	else if (out && export_bundle(crt, data, out))
+		error = _("Failed to encode the public certificate");
 out:
 	gnutls_x509_crt_deinit(crt);
 	gnutls_global_deinit();
@@ -94,7 +139,22 @@ int ikev2_cert_der(const unsigned char *data, size_t size,
 		return -1;
 	der.data = (unsigned char *)data;
 	der.size = size;
-	return check_cert(der, GNUTLS_X509_FMT_DER, filter);
+	return check_cert(der, GNUTLS_X509_FMT_DER, filter, NULL);
+}
+
+int ikev2_cert_bundle(const unsigned char *data, size_t size,
+		      const struct ikev2_cert_filter *filter, struct ikev2_bundle *out)
+{
+	gnutls_datum_t der;
+	if (!out)
+		return -1;
+	*out = (struct ikev2_bundle){ 0 };
+	if (!data || !size || size > 65535 || !filter || !filter->org ||
+	    !filter->unit || !filter->eku)
+		return -1;
+	der.data = (unsigned char *)data;
+	der.size = size;
+	return check_cert(der, GNUTLS_X509_FMT_DER, filter, out);
 }
 
 /* Only the public leaf certificate is needed. No password callbacks or
@@ -126,6 +186,6 @@ int ikev2_cert_check(const char *file, const struct ikev2_cert_filter *filter)
 		fprintf(stderr, _("Supply exactly one PEM public certificate\n"));
 		return -1;
 	}
-	return check_cert(data, GNUTLS_X509_FMT_PEM, filter);
+	return check_cert(data, GNUTLS_X509_FMT_PEM, filter, NULL);
 }
 #endif

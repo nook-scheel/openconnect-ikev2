@@ -12,6 +12,13 @@ int ikev2_profile_load(const char *file, const char *name, char **address,
 		       struct ikev2_cert_filter *filter);
 void ikev2_filter_clear(struct ikev2_cert_filter *filter);
 #ifdef OPENCONNECT_GNUTLS
+/* Public certificate only. Free the resulting DER with free(). */
+struct ikev2_bundle {
+	unsigned char *data;
+	size_t size;
+};
+int ikev2_cert_bundle(const unsigned char *data, size_t size,
+		      const struct ikev2_cert_filter *filter, struct ikev2_bundle *out);
 int ikev2_cert_der(const unsigned char *data, size_t size,
 		   const struct ikev2_cert_filter *filter);
 int ikev2_cert_check(const char *file, const struct ikev2_cert_filter *filter);

@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+set -eu
+command -v openssl >/dev/null || exit 77
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+helper="./certbundle${EXEEXT:-}"
+leaf() {
+	openssl req -x509 -new -days 1 -key "$srcdir/certs/user-key-pkcs1.pem" \
+		-subj "/O=Example Inc/OU=$1/CN=Test" -addext "extendedKeyUsage=$2" \
+		-outform DER -out "$d/cert.der"
+}
+reject() {
+	rc=0
+	"$helper" <"$1" >"$d/bad" || rc=$?
+	test "$rc" = 1
+	test ! -s "$d/bad"
+}
+leaf 'VPN Users' clientAuth,1.2.3.4
+"$helper" <"$d/cert.der" >"$d/bundle.der"
+openssl pkcs7 -inform DER -in "$d/bundle.der" -print_certs -out "$d/certs.pem"
+test "$(grep -c 'BEGIN CERTIFICATE' "$d/certs.pem")" = 1
+openssl x509 -in "$d/certs.pem" -outform DER -out "$d/recovered.der"
+cmp "$d/cert.der" "$d/recovered.der"
+openssl crl2pkcs7 -nocrl -certfile "$d/certs.pem" -outform DER -out "$d/reference.der"
+cmp "$d/bundle.der" "$d/reference.der"
+cat "$d/cert.der" "$d/cert.der" >"$d/duplicate"
+reject "$d/duplicate"
+reject "$d/bundle.der"
+reject /dev/null
+reject "$srcdir/certs/user-key-pkcs1.pem"
+leaf Staff clientAuth,1.2.3.4
+reject "$d/cert.der"
+leaf 'VPN Users' clientAuth
+reject "$d/cert.der"

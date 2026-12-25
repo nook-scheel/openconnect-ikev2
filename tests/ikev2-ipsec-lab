@@ -228,7 +228,7 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap|eap-redirect) expected='OpenConnect matched client certificate and key' ;;
+	eap|eap-redirect) expected='OpenConnect matched client certificate and key, prepared PKCS7' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
 	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
 	eap-filter) expected='OpenConnect certificate selection refused' ;;

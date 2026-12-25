@@ -13,6 +13,7 @@ struct method {
 	certificate_t *leaf;
 #ifndef OC_TEST_RESPONDER
 	struct ikev2_cert_filter filter;
+	struct ikev2_bundle bundle;
 	identification_t *server;
 	uint32_t sa_id;
 #endif
@@ -53,6 +54,7 @@ static void dispose(eap_method_t *method)
 	if (m->leaf)
 		m->leaf->destroy(m->leaf);
 #ifndef OC_TEST_RESPONDER
+	free(m->bundle.data);
 	ikev2_filter_clear(&m->filter);
 	DESTROY_IF(m->server);
 #endif
@@ -185,6 +187,18 @@ static bool matching_key(certificate_t *leaf)
 	return ok;
 }
 
+static bool prepare_bundle(struct method *m)
+{
+	chunk_t der = chunk_empty;
+	int rc;
+
+	if (!m->leaf->get_encoding(m->leaf, CERT_ASN1_DER, &der))
+		return FALSE;
+	rc = ikev2_cert_bundle(der.ptr, der.len, &m->filter, &m->bundle);
+	chunk_free(&der);
+	return rc == 0;
+}
+
 static status_t initiate(eap_method_t *method, eap_payload_t **out)
 {
 	return FAILED;
@@ -216,8 +230,10 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 				DBG1(DBG_IKE, "OpenConnect certificate selection refused");
 			else if (!matching_key(m->leaf))
 				DBG1(DBG_IKE, "OpenConnect matching private key unavailable");
+			else if (!prepare_bundle(m))
+				DBG1(DBG_IKE, "OpenConnect certificate encoding failed");
 			else
-				DBG1(DBG_IKE, "OpenConnect matched client certificate and key");
+				DBG1(DBG_IKE, "OpenConnect matched client certificate and key, prepared PKCS7");
 		}
 		return FAILED;
 	}
