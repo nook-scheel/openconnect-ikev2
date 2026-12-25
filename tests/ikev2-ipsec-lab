@@ -783,9 +783,17 @@ if [ -n "$vip" ]; then
 	before=$(docker exec "$client" ip -o -4 addr show to "$vip/32")
 	test -z "$before"
 fi
+# The VICI initiate reply is lost when the first gateway redirects the SA
+# during EAP; verify the outcome on the daemon instead of the CLI status.
+if [ "$mode" = eap-redirect-auth-static ]; then
+	oc negotiate oc-host oc-data || true
+	sas "$client" | grep -E '^oc-host: .*ESTABLISHED'
+	sas "$client" | grep -E '^  oc-data: .*INSTALLED'
+else
 if ! oc negotiate oc-host oc-data; then
 	for node in "$client" "$server"; do docker exec "$node" tail -n 25 /tmp/ike.log; done
 	exit 1
+fi
 fi
 if [ "$mode" = eap-delay-static ]; then
 	docker exec "$server" grep -F 'Test peer delaying password challenge by 16 seconds' /tmp/ike.log
