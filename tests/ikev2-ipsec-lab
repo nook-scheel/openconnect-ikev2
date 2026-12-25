@@ -570,6 +570,7 @@ if [ "$3" = client ] && { [ -n "$login_setting" ] || [ "$5" = eap-login-off ]; }
 	remote=server.example
 	value=0x66697874757265263c34323e
 	if [ "$5" = eap-login-other ]; then remote=other.example; fi
+	if [ "$5" = eap-dn-static ]; then remote='CN=gateway.example'; fi
 	if [ "$5" = eap-login-bad ]; then value=0x6661696c; fi
 	chmod 600 /etc/swanctl/swanctl.conf
 	cat >>/etc/swanctl/swanctl.conf <<CONF
