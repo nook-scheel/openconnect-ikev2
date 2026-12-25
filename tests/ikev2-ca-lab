@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+# Verify X.509 decoding of this image's active Ubuntu roots, with no VPN
+# configuration, client keys or network. Never modify a host trust store.
+set -eu
+docker run --rm -i --network none --cap-add NET_ADMIN oc-ike6-dev:local sh -es <<'LAB'
+umask 077
+mkdir -p /run/openconnect
+plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1 openssl"
+cat >/etc/strongswan.conf <<CONF
+swanctl {
+  load = $plugins
+}
+charon {
+  load = $plugins kernel-netlink socket-default vici
+  plugins {
+    vici {
+      socket = unix:///run/openconnect/charon.vici
+    }
+  }
+}
+CONF
+expected=$(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)
+test "$expected" -gt 0
+for ca in /etc/ssl/certs/*.pem; do
+	cp "$ca" /etc/swanctl/x509ca/
+done
+stdbuf -oL /usr/lib/ipsec/charon >/tmp/ike.log 2>&1 &
+for i in $(seq 1 50); do
+	[ ! -S /run/openconnect/charon.vici ] || break
+	sleep .1
+done
+grep -F 'loaded plugins:' /tmp/ike.log | grep -wq openssl
+swanctl --load-creds --uri unix:///run/openconnect/charon.vici >/tmp/load 2>&1
+loaded=$(grep -c 'loaded certificate' /tmp/load)
+echo "Loaded $loaded of $expected roots"
+test "$loaded" = "$expected"
+if grep -q 'building CRED_CERTIFICATE - X509 failed' /tmp/ike.log; then exit 1; fi
+echo 'PASS root certificate decoding'
+LAB

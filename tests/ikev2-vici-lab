@@ -67,7 +67,7 @@ CONF
 	swanctl --load-all --file /tmp/$role.swan --uri unix://$socket
 }
 trap 'if [ "$?" -ne 0 ]; then tail -n 20 /tmp/server.log /tmp/client.log; fi' EXIT
-if /opt/oc --ikev2 negotiate oc-lab; then exit 1; fi
+if /opt/oc --ikev2 ike-only oc-lab; then exit 1; fi
 start_peer server client 16000 15000 /run/server.vici
 # Separate ports and sockets, but both lab daemons use the same compiled pid path.
 mv /run/charon.pid /run/server.pid
@@ -79,16 +79,24 @@ uri=unix:///run/openconnect/charon.vici
 
 oc() { /opt/oc --ikev2 "$@"; }
 sas() { swanctl --list-sas --uri "$uri"; }
-if oc negotiate 'oc-*'; then exit 1; fi
-if oc negotiate oc-absent; then exit 1; fi
+rc=0
+oc negotiate oc-lab 2>/tmp/missing-child || rc=$?
+test "$rc" = 2
+grep -F 'negotiate NAME CHILD' /tmp/missing-child
+sas >/tmp/unstarted
+test ! -s /tmp/unstarted
+if oc ike-only 'oc-*'; then exit 1; fi
+if oc ike-only oc-absent; then exit 1; fi
 if [ "$SCENARIO" = normal ]; then
-	oc negotiate oc-lab
+	oc ike-only oc-lab
 	sas > /tmp/active
 	grep -E '^oc-lab: .*ESTABLISHED, IKEv2,' /tmp/active
 	if grep -q 'INSTALLED' /tmp/active; then exit 1; fi
 	oc release oc-lab
 else
-	if oc negotiate oc-lab; then exit 1; fi
+	if oc ike-only oc-lab 2>/tmp/rejected; then exit 1; fi
+	grep -F 'First IKE_AUTH reply contained only AUTH_FAILED' /tmp/rejected
+	if grep -q 'parsed IKE_AUTH' /tmp/rejected; then exit 1; fi
 	grep -E "verification of AUTH payload failed|tried .*shared key.*failed|AUTH_FAILED" /tmp/server.log
 fi
 sas > /tmp/after

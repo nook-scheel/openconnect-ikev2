@@ -11,6 +11,29 @@ static int valid_config_name(const char *name)
 		!name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")];
 }
 
+/* Control events arrive on a libvici thread. Keep no shared state, and
+ * never copy log lines, peer-supplied values or credentials into CLI output.
+ * These hints do not determine the result of the operation. */
+static void negotiation_hint(void *user, char *event, vici_res_t *msg)
+{
+	char group[] = "group", message[] = "msg", empty[] = "";
+	const char *tag = vici_find_str(msg, empty, group);
+	const char *line = vici_find_str(msg, empty, message);
+
+	if (!strcmp(tag, "ENC") &&
+	    !strcmp(line, "parsed IKE_AUTH response 1 [ N(AUTH_FAILED) ]"))
+		fputs(_("First IKE_AUTH reply contained only AUTH_FAILED. No EAP challenge received.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "OpenConnect network policy refused"))
+		fputs(_("Local forwarding policy or IPsec selectors rejected the connection.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "OpenConnect stopped at unprocessed configuration"))
+		fputs(_("Server configuration requires processing before tunnel setup.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "closing IKE_SA due CHILD_SA setup failure"))
+		fputs(_("IPsec setup failed after IKE authentication. Closing the IKE session.\n"), stderr);
+}
+
 /* Never submit requests to the system-wide charon socket. A separate
  * daemon owns credentials, allowed peers, authentication and policy. */
 int ikev2_vici(const char *name, const char *child, int initiate)
@@ -21,7 +44,7 @@ int ikev2_vici(const char *name, const char *child, int initiate)
 	/* libvici 5.9 takes mutable string arguments. */
 	char uri[] = "unix:///run/openconnect/charon.vici";
 	char start[] = "initiate", stop[] = "terminate";
-	char child_key[] = "child";
+	char child_key[] = "child", log_event[] = "control-log";
 	char ike[] = "ike", fmt[] = "%s", timeout[] = "timeout", ms[] = "15000";
 	char empty[] = "", success[] = "success";
 	int rc = 1;
@@ -38,6 +61,9 @@ int ikev2_vici(const char *name, const char *child, int initiate)
 		goto done;
 	}
 
+	/* Older daemons may not offer this optional event. */
+	if (initiate)
+		vici_register(conn, log_event, negotiation_hint, NULL);
 	req = vici_begin(initiate ? start : stop);
 	vici_add_key_valuef(req, ike, fmt, name);
 	if (child)

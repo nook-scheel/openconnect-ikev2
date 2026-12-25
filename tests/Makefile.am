@@ -74,7 +74,7 @@ EXTRA_DIST = certs/ca.pem certs/ca-key.pem certs/user-cert.pem $(USER_KEYS) $(US
 
 dist_check_SCRIPTS = autocompletion symbols
 TESTS = autocompletion symbols ikev2-profile
-EXTRA_DIST += ikev2-profile ikev2-cert ikev2-vici-lab ikev2-ipsec-lab ikev2-vici.Dockerfile \
+EXTRA_DIST += ikev2-profile ikev2-cert ikev2-ca-lab ikev2-vici-lab ikev2-ipsec-lab ikev2-vici.Dockerfile \
 	ikev2-eap.Dockerfile ikev2-gateway.Dockerfile oc-eap-bind.patch oc-eap-responder.h build-oc-eap build-ikev2-git
 if OPENCONNECT_GNUTLS
 TESTS += ikev2-cert

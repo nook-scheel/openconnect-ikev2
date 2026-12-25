@@ -73,8 +73,14 @@ static int installed(const char *dir, const char *name)
 int ikev2_command(int argc, char **argv)
 {
 #ifdef HAVE_IKEV2_VICI
-	if ((argc == 2 || argc == 3) && !strcmp(argv[0], "negotiate"))
-		return ikev2_vici(argv[1], argc == 3 ? argv[2] : NULL, 1);
+	if (argc == 3 && !strcmp(argv[0], "negotiate"))
+		return ikev2_vici(argv[1], argv[2], 1);
+	if (argc == 2 && !strcmp(argv[0], "negotiate")) {
+		fprintf(stderr, _("IPsec requires a CHILD name. Use --ikev2 negotiate NAME CHILD.\n"));
+		return 2;
+	}
+	if (argc == 2 && !strcmp(argv[0], "ike-only"))
+		return ikev2_vici(argv[1], NULL, 1);
 	if (argc == 2 && !strcmp(argv[0], "release"))
 		return ikev2_vici(argv[1], NULL, 0);
 #endif
@@ -113,5 +119,8 @@ int ikev2_command(int argc, char **argv)
 	}
 #endif
 	fprintf(stderr, _("Usage: openconnect --ikev2 check XML NAME [PEM] | connect NAME | stats | disconnect\n"));
+#ifdef HAVE_IKEV2_VICI
+	fprintf(stderr, _("       openconnect --ikev2 negotiate NAME CHILD | ike-only NAME | release NAME\n"));
+#endif
 	return 2;
 }
