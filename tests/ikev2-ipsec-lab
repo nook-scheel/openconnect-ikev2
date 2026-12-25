@@ -10,6 +10,8 @@ scenario() (
 mode=$1
 network=oc-ipsec-$$-$mode
 client=
+forward4=0
+forward6=0
 server=
 frontend=
 cleanup() {
@@ -24,7 +26,8 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 peer() {
 	docker run -d --rm --network "$network" --cap-add NET_ADMIN \
-		--sysctl net.ipv4.ip_forward=0 "$@" "$image" sleep 180
+		--sysctl net.ipv4.ip_forward="${forward4:-0}" \
+		--sysctl net.ipv6.conf.all.forwarding="${forward6:-0}" "$@" "$image" sleep 180
 }
 if [ "$image" = oc-ike6-dev:local ]; then
 	plugin=/usr/lib/ipsec/plugins/libstrongswan-eap-oc.so
@@ -35,7 +38,13 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	eap-redirect*) frontend=$(peer -v "$dir/oc-responder.so:$plugin:ro") ;;
 	esac
 	server=$(peer -v "$dir/oc-responder.so:$plugin:ro")
+	case "$mode" in
+	eap-forward4) forward4=1 ;;
+	eap-forward6) forward6=1 ;;
+	esac
 	client=$(peer -v "$binary:/opt/oc:ro" -v "$dir/oc-peer.so:$plugin:ro")
+	test "$(docker exec "$client" cat /proc/sys/net/ipv4/ip_forward)" = "$forward4"
+	test "$(docker exec "$client" cat /proc/sys/net/ipv6/conf/all/forwarding)" = "$forward6"
 else
 	server=$(peer)
 	client=$(peer -v "$binary:/opt/oc:ro")
@@ -214,6 +223,14 @@ if [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" 
 		result=$(sas "$node")
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
+	if [ "$mode" = eap-forward4 ] || [ "$mode" = eap-forward6 ]; then
+		docker exec "$client" grep -F 'OpenConnect cannot confirm forwarding is disabled' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
+		test "$(docker exec "$client" cat /proc/sys/net/ipv4/ip_forward)" = "$forward4"
+		test "$(docker exec "$client" cat /proc/sys/net/ipv6/conf/all/forwarding)" = "$forward6"
+		echo "PASS $mode refused before init"
+		exit 0
+	fi
 	if [ "$mode" = eap-host ]; then
 		docker exec "$client" grep -F 'OpenConnect profile does not match IKE server identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
@@ -286,6 +303,8 @@ done
 echo 'PASS IPsec'
 )
 if [ "${2-}" = --eap ]; then
+	scenario eap-forward4
+	scenario eap-forward6
 	scenario eap-mismatch
 	scenario eap-redirect
 	scenario eap-redirect-bad

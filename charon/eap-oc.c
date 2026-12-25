@@ -64,6 +64,51 @@ static void dispose(eap_method_t *method)
 #ifdef OC_TEST_RESPONDER
 #include "../tests/oc-eap-responder.h"
 #else
+#include <dirent.h>
+#include <errno.h>
+
+/* The lab peer has no gateway policy implementation. Require non-forwarding
+ * Linux namespaces, including per-interface overrides and future defaults.
+ * This is a precondition for EAP, not enforcement for an established SA. */
+static bool forwarding_off(const char *directory)
+{
+	DIR *dir = opendir(directory);
+	struct dirent *entry;
+	bool all = FALSE, defaults = FALSE, ok = FALSE;
+
+	if (!dir)
+		return FALSE;
+	for (;;) {
+		char path[512], value[4];
+		int len;
+		FILE *file;
+
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			ok = !errno && all && defaults;
+			break;
+		}
+		if (streq(entry->d_name, ".") || streq(entry->d_name, ".."))
+			continue;
+		len = snprintf(path, sizeof(path), "%s/%s/forwarding", directory, entry->d_name);
+		if (len < 0 || (size_t)len >= sizeof(path))
+			break;
+		file = fopen(path, "r");
+		if (!file)
+			break;
+		bool disabled = fread(value, 1, sizeof(value), file) == 2 &&
+				!ferror(file) && !memcmp(value, "0\n", 2);
+		fclose(file);
+		if (!disabled)
+			break;
+		all |= streq(entry->d_name, "all");
+		defaults |= streq(entry->d_name, "default");
+	}
+	closedir(dir);
+	return ok;
+}
+
 /* A redirect changes the destination address, never the trusted identity.
  * Require a completed public-key authentication round for that identity. */
 static bool authenticated_server(ike_sa_t *sa, identification_t *server)
@@ -215,6 +260,11 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 
 	DBG1(DBG_IKE, "OC plugin processing EAP request");
 	*out = NULL;
+	if (!forwarding_off("/proc/sys/net/ipv4/conf") ||
+	    !forwarding_off("/proc/sys/net/ipv6/conf")) {
+		DBG1(DBG_IKE, "OpenConnect cannot confirm forwarding is disabled");
+		return FAILED;
+	}
 	if (!sa || (!m->server && !bind_profile(m, sa)) ||
 	    m->sa_id != sa->get_unique_id(sa) ||
 	    !m->server->equals(m->server, sa->get_other_id(sa)))
