@@ -131,6 +131,30 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	    reply.id != get_id(method) || reply.code != OC_EAP_RESPONSE || reply.type != 254 ||
 	    reply.vendor != 9 || reply.method != 0x44425250 || reply.len < 5)
 		return FAILED;
+	/* Learn the real client's wire format instead of checking fixtures. */
+	if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_learn", FALSE, lib->ns)) {
+		DBG1(DBG_IKE, "Test peer learning EAP response: %B", &data);
+		switch (reply.id) {
+		case 41:
+			set_id(method, 42);
+			return send_fixture(method, out,
+				"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
+				"<client-cert-request/></config-auth>");
+		case 42:
+			set_id(method, 43);
+			return send_fixture(method, out,
+				"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
+				"<auth id='login'><form><input type='password' name='password'/>"
+				"</form></auth></config-auth>");
+		case 43:
+			set_id(method, 44);
+			return send_fixture(method, out,
+				"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
+				"<auth id='success'/></config-auth>");
+		default:
+			return FAILED;
+		}
+	}
 	if (reply.id == 44) {
 		static const char ack[] =
 			"<config-auth client=\"vpn\" type=\"ack\" aggregate-auth-version=\"2\">"
