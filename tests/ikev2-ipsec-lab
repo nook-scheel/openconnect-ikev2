@@ -806,7 +806,9 @@ if [ "$static" = 1 ]; then
 	for stage in 'OpenConnect init' 'certificate proof' 'login fixture' 'static completion ACK'; do
 		docker exec "$server" grep -F "Test peer verified $stage" /tmp/ike.log
 	done
-	docker exec "$client" grep -F "authentication of 'server.example' with RSA" /tmp/ike.log
+	server_name=server.example
+	if [ "$mode" = eap-dn-static ]; then server_name='CN=gateway.example'; fi
+	docker exec "$client" grep -F "authentication of '$server_name' with RSA" /tmp/ike.log
 	if [ -n "$frontend" ]; then
 		docker exec "$frontend" grep -F 'Test peer requested an IKE redirect' /tmp/ike.log
 		docker exec "$client" grep -F 'OpenConnect verified profile identity after IKE redirect' /tmp/ike.log
