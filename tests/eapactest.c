@@ -110,7 +110,7 @@ int main(void)
 	CHECK(len > 16 && !oc_eap_read(&reply, buf, len));
 	CHECK(reply.code == OC_EAP_RESPONSE && reply.id == 255 && reply.type == 254);
 	CHECK(reply.vendor == 9 && reply.method == 0x44425250 && reply.len == len - 12U);
-	CHECK(!reply.data[0] && !reply.data[1] && !reply.data[2] && reply.data[3] == len - 16);
+	CHECK(!reply.data[0] && !reply.data[1] && reply.data[2] * 256 + reply.data[3] == len - 16);
 	CHECK(oc_eap_ac_init(&s, buf, len - 1) == -ENOSPC);
 	const uint8_t fields[] = {0, 3, 0, 2, 4, 0, 0, 1, 0, 1, 9};
 	CHECK(oc_eap_ac_certificate(&s, failure, 2, fields + 10, 1, buf, sizeof(buf)) == -EINVAL);
