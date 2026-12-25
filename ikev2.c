@@ -269,8 +269,10 @@ static int installed(const char *dir, const char *name)
 int ikev2_command(int argc, char **argv)
 {
 #ifdef HAVE_IKEV2_VICI
-	if (argc == 2 && (!strcmp(argv[0], "negotiate") || !strcmp(argv[0], "release")))
-		return ikev2_vici(argv[1], !strcmp(argv[0], "negotiate"));
+	if ((argc == 2 || argc == 3) && !strcmp(argv[0], "negotiate"))
+		return ikev2_vici(argv[1], argc == 3 ? argv[2] : NULL, 1);
+	if (argc == 2 && !strcmp(argv[0], "release"))
+		return ikev2_vici(argv[1], NULL, 0);
 #endif
 	if ((argc == 3 || argc == 4) && !strcmp(argv[0], "check")) {
 		char *address = NULL;

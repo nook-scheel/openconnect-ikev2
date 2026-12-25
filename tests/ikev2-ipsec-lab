@@ -1,0 +1,164 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+# Two disposable peers, one isolated Docker bridge. No host routing or VPN files.
+set -eu
+binary=$(realpath "${1:?pass the Linux openconnect executable}")
+test -x "$binary"
+scenario() (
+mode=$1
+network=oc-ipsec-$$-$mode
+client=
+server=
+cleanup() {
+	for node in "$client" "$server"; do
+		[ -n "$node" ] || continue
+		docker rm -f "$node" >/dev/null || true
+	done
+	docker network rm "$network" >/dev/null
+}
+docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated "$network" >/dev/null
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+peer() {
+	docker run -d --rm --network "$network" --cap-add NET_ADMIN \
+		--sysctl net.ipv4.ip_forward=0 "$@" oc-ike-dev:local sleep 180
+}
+server=$(peer)
+client=$(peer -v "$binary:/opt/oc:ro")
+addr() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+src=$(addr "$client")
+dst=$(addr "$server")
+test -n "$src"
+test -n "$dst"
+test "$src" != "$dst"
+cert() {
+	docker exec -i "$1" sh -es -- "$2" <<'PEER'
+umask 077
+test -z "$(ip route show default)"
+test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0
+openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+	-subj "/CN=$1.example" -addext "subjectAltName=DNS:$1.example" \
+	-addext "basicConstraints=critical,CA:FALSE" \
+	-keyout /etc/swanctl/private/local.pem -out /etc/swanctl/x509/local.pem 2>/tmp/gen.log
+PEER
+}
+cert "$server" server
+cert "$client" client
+pin() {
+	docker exec "$1" cat /etc/swanctl/x509/local.pem |
+		docker exec -i "$2" sh -ec 'cat >/etc/swanctl/x509/peer.pem; test -s /etc/swanctl/x509/peer.pem'
+}
+if [ "$mode" = mismatch ]; then
+	# Same DNS identity as the server, independently generated key.
+	docker exec "$client" sh -ec '
+		umask 077
+		openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+			-subj /CN=server.example -addext subjectAltName=DNS:server.example \
+			-addext basicConstraints=critical,CA:FALSE \
+			-keyout /dev/null -out /etc/swanctl/x509/peer.pem 2>/tmp/gen-peer.log'
+else
+	pin "$server" "$client"
+fi
+pin "$client" "$server"
+configure() {
+	docker exec -i "$1" sh -es -- "$2" "$3" "$4" "$5" <<'PEER'
+mkdir -m 700 /run/openconnect
+plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
+cat >/etc/strongswan.conf <<CONF
+swanctl {
+  load = $plugins
+}
+charon {
+  load = $plugins kernel-netlink socket-default vici
+  plugins {
+    vici {
+      socket = unix:///run/openconnect/charon.vici
+    }
+  }
+}
+CONF
+cat >/etc/swanctl/swanctl.conf <<CONF
+connections {
+  oc-host {
+    version = 2
+    local_addrs = $1
+    remote_addrs = $2
+    proposals = aes256-sha256-curve25519
+    local {
+      auth = pubkey
+      id = $3.example
+      certs = local.pem
+    }
+    remote {
+      auth = pubkey
+      id = $4.example
+      certs = peer.pem
+    }
+    children {
+      oc-data {
+        mode = tunnel
+        local_ts = $1/32[1]
+        remote_ts = $2/32[1]
+        esp_proposals = aes256-sha256
+      }
+    }
+  }
+}
+CONF
+PEER
+	docker exec -d "$1" sh -c 'exec stdbuf -oL /usr/lib/ipsec/charon >/tmp/ike.log 2>&1'
+	docker exec "$1" sh -ec '
+		for i in $(seq 1 50); do
+			[ ! -S /run/openconnect/charon.vici ] || break
+			sleep .1
+		done
+		swanctl --load-all --uri unix:///run/openconnect/charon.vici'
+}
+configure "$server" "$dst" "$src" server client
+configure "$client" "$src" "$dst" client server
+oc() { docker exec "$client" /opt/oc --ikev2 "$@"; }
+sas() { docker exec "$1" swanctl --list-sas --uri unix:///run/openconnect/charon.vici; }
+if oc negotiate oc-host oc-absent; then exit 1; fi
+if oc negotiate oc-host 'oc-*'; then exit 1; fi
+empty_sad() {
+	count=$(docker exec "$1" ip xfrm state count)
+	printf '%s\n' "$count" | grep -Eq 'SAD count 0$'
+}
+if [ "$mode" = mismatch ]; then
+	if oc negotiate oc-host oc-data; then exit 1; fi
+	docker exec "$client" grep -F 'signature validation failed' /tmp/ike.log
+	docker exec "$client" grep -F 'N(AUTH_FAILED)' /tmp/ike.log
+	empty_sad "$client"
+	result=$(sas "$client")
+	test -z "$result"
+	echo 'PASS untrusted peer'
+	exit 0
+fi
+if ! oc negotiate oc-host oc-data; then
+	for node in "$client" "$server"; do docker exec "$node" tail -n 25 /tmp/ike.log; done
+	exit 1
+fi
+for node in "$client" "$server"; do
+	count=$(docker exec "$node" ip xfrm state count)
+	printf '%s\n' "$count" | grep -Eq 'SAD count 2$'
+done
+docker exec "$client" ping -n -c 3 -i .2 -W 2 "$dst"
+for node in "$client" "$server"; do
+	stats=$(sas "$node")
+	printf '%s\n' "$stats"
+	printf '%s\n' "$stats" | grep -q 'oc-host: .*ESTABLISHED, IKEv2'
+	printf '%s\n' "$stats" | grep -q 'oc-data: .*INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128'
+	for direction in in out; do
+		printf '%s\n' "$stats" | grep -Eq "^ +$direction +.* +3 packets"
+	done
+done
+oc release oc-host
+for node in "$client" "$server"; do
+	after=$(sas "$node")
+	test -z "$after"
+	empty_sad "$node"
+done
+echo 'PASS IPsec'
+)
+scenario mismatch
+scenario trusted

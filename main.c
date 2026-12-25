@@ -1025,7 +1025,7 @@ static void usage(void)
 
 	print_supported_protocols_usage();
 #ifdef HAVE_IKEV2_VICI
-	printf("  --ikev2 negotiate NAME | release NAME   %s\n", _("Manage an IKE SA via the dedicated VICI socket"));
+	printf("  --ikev2 negotiate NAME [CHILD] | release NAME   %s\n", _("Manage IKE and IPsec SAs via the dedicated VICI socket"));
 #endif
 	printf("  --ikev2 check XML NAME [PEM]    %s\n", _("Check a Cisco IPsec profile offline"));
 #ifndef _WIN32

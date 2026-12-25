@@ -74,7 +74,7 @@ EXTRA_DIST = certs/ca.pem certs/ca-key.pem certs/user-cert.pem $(USER_KEYS) $(US
 
 dist_check_SCRIPTS = autocompletion symbols
 TESTS = autocompletion symbols ikev2-profile
-EXTRA_DIST += ikev2-profile ikev2-cert ikev2-vici-lab ikev2-vici.Dockerfile
+EXTRA_DIST += ikev2-profile ikev2-cert ikev2-vici-lab ikev2-ipsec-lab ikev2-vici.Dockerfile
 if OPENCONNECT_GNUTLS
 TESTS += ikev2-cert
 endif
