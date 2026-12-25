@@ -207,7 +207,7 @@
  				break;
  			default:
  				if (message->get_payload(message, PLV2_EAP))
-@@ -1784,6 +1800,14 @@
+@@ -1784,6 +1800,16 @@
  	}
  	if (this->expect_another_auth || this->do_another_auth || this->my_auth)
  	{
@@ -216,8 +216,10 @@
 +			lib->settings->get_bool(lib->settings,
 +							"%s.plugins.eap-oc.cisco_client", FALSE, lib->ns))
 +		{
++			/* handle_redirect() resets the task manager and migrates this
++			 * task; returning SUCCESS would destroy the migrated task. */
 +			this->ike_sa->handle_redirect(this->ike_sa, this->redirect_to);
-+			return SUCCESS;
++			return NEED_MORE;
 +		}
  		return NEED_MORE;
  	}
