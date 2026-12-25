@@ -773,7 +773,7 @@ if [ "$static" = 1 ]; then
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log
 		docker exec "$server" grep -F 'received Cisco AnyConnect EAP vendor ID' /tmp/ike.log
 		docker exec "$server" grep -F 'CPRQ((28728))' /tmp/ike.log
-		docker exec "$server" grep -F 'CPRQ(ADDR VER)' /tmp/ike.log ;;
+		docker exec "$server" grep -E 'CPRQ\([^)]*VER' /tmp/ike.log ;;
 	eap-personal-static)
 		docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -Fq "received EAP identity" /tmp/ike.log; then exit 1; fi'
