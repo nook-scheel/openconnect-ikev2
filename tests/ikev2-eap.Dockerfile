@@ -17,3 +17,5 @@ RUN cd /opt/strongswan/src/libcharon && \
     make -j3 && make install
 COPY oc-eap-bind.patch /tmp/oc-eap-bind.patch
 RUN cd /opt/strongswan/src/libcharon && patch --fuzz=0 -p1 < /tmp/oc-eap-bind.patch && make -j3 && make install
+COPY oc-cisco-compat.patch /tmp/oc-cisco-compat.patch
+RUN cd /opt/strongswan && patch --fuzz=0 -p1 < /tmp/oc-cisco-compat.patch && make -j3 && make install
