@@ -114,3 +114,71 @@
  		vips->destroy(vips);
  
  		if (cp)
+--- a/src/libcharon/sa/ikev2/authenticators/pubkey_authenticator.c
++++ b/src/libcharon/sa/ikev2/authenticators/pubkey_authenticator.c
+@@ -614,6 +614,37 @@
+ 	}
+ 	DBG1(DBG_IKE, "rejecting certificate without digitalSignature or "
+ 		 "nonRepudiation keyUsage flags");
++	return FALSE;
++}
++
++/* Cisco ASA signs IKEv2 AUTH with SHA-2 but declares the legacy RSA method.
++ * After a SHA-1 failure retry the SHA-2 family when compat mode is enabled. */
++static bool verify_rsa_compat(public_key_t *public, signature_params_t *params,
++							  chunk_t octets, chunk_t auth_data, bool cisco_compat)
++{
++	static const signature_scheme_t fallbacks[] = {
++		SIGN_RSA_EMSA_PKCS1_SHA2_256,
++		SIGN_RSA_EMSA_PKCS1_SHA2_384,
++		SIGN_RSA_EMSA_PKCS1_SHA2_512,
++	};
++	int i;
++
++	if (public->verify(public, params->scheme, params->params, octets,
++					   auth_data))
++	{
++		return TRUE;
++	}
++	if (!cisco_compat || params->scheme != SIGN_RSA_EMSA_PKCS1_SHA1)
++	{
++		return FALSE;
++	}
++	for (i = 0; i < countof(fallbacks); i++)
++	{
++		if (public->verify(public, fallbacks[i], NULL, octets, auth_data))
++		{
++			return TRUE;
++		}
++	}
+ 	return FALSE;
+ }
+ 
+@@ -633,6 +664,7 @@
+ 	status_t status = NOT_FOUND;
+ 	const char *reason DBG_UNUSED = "unsupported";
+ 	bool online;
++	bool cisco_compat;
+ 
+ 	auth_payload = (auth_payload_t*)message->get_payload(message, PLV2_AUTH);
+ 	if (!auth_payload)
+@@ -666,6 +698,8 @@
+ 		return FAILED;
+ 	}
+ 
++	cisco_compat = lib->settings->get_bool(lib->settings,
++							"%s.plugins.eap-oc.cisco_client", FALSE, lib->ns);
+ 	id = this->ike_sa->get_other_id(this->ike_sa);
+ 	if (!get_auth_octets_scheme(this, TRUE, id, this->ppk, &octets, &params))
+ 	{
+@@ -678,8 +712,8 @@
+ 													key_type, id, auth, online);
+ 	while (enumerator->enumerate(enumerator, &public, &current_auth))
+ 	{
+-		if (public->verify(public, params->scheme, params->params, octets,
+-						   auth_data) &&
++		if (verify_rsa_compat(public, params, octets, auth_data,
++							  cisco_compat) &&
+ 			is_compliant_cert(current_auth))
+ 		{
+ 			if (auth_method != AUTH_DS)
