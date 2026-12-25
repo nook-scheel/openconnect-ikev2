@@ -17,6 +17,7 @@ struct method {
 	struct ikev2_bundle bundle;
 	identification_t *server;
 	uint32_t sa_id;
+	timeval_t deadline;
 	bool proof_sent, login_sent;
 #endif
 	bool completion_ready;
@@ -44,6 +45,18 @@ static bool mutual(eap_method_t *method)
 	return FALSE;
 }
 
+#ifndef OC_TEST_RESPONDER
+static bool auth_expired(struct method *m)
+{
+	timeval_t now;
+	time_monotonic(&now);
+	if (timercmp(&now, &m->deadline, <))
+		return FALSE;
+	DBG1(DBG_IKE, "OpenConnect profile authentication timeout expired");
+	return TRUE;
+}
+#endif
+
 static status_t get_msk(eap_method_t *method, chunk_t *key)
 {
 	struct method *m = (struct method *)method;
@@ -53,6 +66,10 @@ static status_t get_msk(eap_method_t *method, chunk_t *key)
 		DBG1(DBG_IKE, "OpenConnect refused incomplete EAP exchange");
 		return FAILED;
 	}
+#ifndef OC_TEST_RESPONDER
+	if (auth_expired(m))
+		return FAILED;
+#endif
 	/* The lab method authenticates the IKE transcript with a certificate
 	 * and exports no MSK. charon must still exchange and verify both
 	 * final AUTH payloads (RFC 7296 sections 2.15 and 2.16). */
@@ -376,6 +393,7 @@ static bool authenticated_server(ike_sa_t *sa, identification_t *server)
 static bool bind_profile(struct method *m, ike_sa_t *sa)
 {
 	identification_t *server = sa->get_other_id(sa);
+	struct ikev2_profile_info info;
 	char *name, *host = NULL;
 	chunk_t fqdn;
 	bool match;
@@ -387,9 +405,16 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	}
 	name = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.profile",
 				      NULL, lib->ns);
-	if (!name || !*name || ikev2_profile_load("/etc/openconnect/profile.xml",
-						 name, &host, &m->filter) != 1)
+	time_monotonic(&m->deadline);
+	if (!name || !*name || ikev2_profile_load(OC_IKE_PROFILE, name, &host,
+						  &m->filter, &info) != 1)
 		return FALSE;
+	if (info.has_group || info.has_pins) {
+		DBG1(DBG_IKE, "OpenConnect unsupported profile group or certificate pins");
+		free(host);
+		return FALSE;
+	}
+	timeval_add_ms(&m->deadline, info.auth_seconds * 1000);
 	fqdn = server->get_encoding(server);
 	match = fqdn.len && strlen(host) == fqdn.len && !memchr(fqdn.ptr, 0, fqdn.len) &&
 		!strncasecmp(host, (char *)fqdn.ptr, fqdn.len);
@@ -513,7 +538,7 @@ static status_t certificate_response(struct method *m, eap_payload_t **out)
 		goto done;
 	len = oc_eap_ac_certificate(&m->exchange, m->bundle.data, m->bundle.size,
 				    signature.ptr, signature.len, wire, UINT16_MAX);
-	if (len <= 0)
+	if (len <= 0 || auth_expired(m))
 		goto done;
 	*out = eap_payload_create_data(chunk_create(wire, len));
 	if (*out) {
@@ -587,7 +612,7 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 	len = oc_eap_ac_login(&m->exchange, user.ptr, user.len, password.ptr,
 			      password.len, wire.ptr, wire.len);
 	key->destroy(key);
-	if (len > 0)
+	if (len > 0 && !auth_expired(m))
 		*out = eap_payload_create_data(chunk_create(wire.ptr, len));
 	chunk_clear(&wire);
 	m->login_sent = *out != NULL;
@@ -620,7 +645,7 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	    m->sa_id != sa->get_unique_id(sa) ||
 	    !m->server->equals(m->server, sa->get_other_id(sa)))
 		return FAILED;
-	if (oc_eap_ac_request(&m->exchange, data.ptr, data.len))
+	if (auth_expired(m) || oc_eap_ac_request(&m->exchange, data.ptr, data.len))
 		return FAILED;
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event == OC_AGG_COMPLETE) {

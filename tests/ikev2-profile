@@ -60,3 +60,25 @@ write_profile '<PrimaryProtocol>IPsec<StandardAuthenticationOnly>false</Standard
 reject 'VPN (DC)'
 dd if=/dev/zero of="$d/profile.xml" bs=1024 count=1025 2>/dev/null
 reject 'VPN (DC)'
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+check 'VPN (DC)' | grep -Fx 'AuthenticationTimeout=12'
+for seconds in 10 30 120 9 121 18446744073709551616 0 +30 1e1 12x; do
+ write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+ sed "s@<ServerList>@<ClientInitialization><AuthenticationTimeout>$seconds</AuthenticationTimeout></ClientInitialization><ServerList>@" "$d/profile.xml" >"$d/tmp"
+ mv "$d/tmp" "$d/profile.xml"
+ case "$seconds" in
+  10|30|120) check 'VPN (DC)' | grep -Fx "AuthenticationTimeout=$seconds" ;;
+  *) reject 'VPN (DC)' ;;
+ esac
+done
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+sed 's@<ServerList>@<ClientInitialization><AuthenticationTimeout>30</AuthenticationTimeout><AuthenticationTimeout>10</AuthenticationTimeout></ClientInitialization><ServerList>@' "$d/profile.xml" >"$d/tmp"
+mv "$d/tmp" "$d/profile.xml"
+reject 'VPN (DC)'
+write_profile '<UserGroup>sample-group</UserGroup><PrimaryProtocol>IPsec</PrimaryProtocol><CertificatePinList><Pin>sample-pin</Pin></CertificatePinList>'
+check 'VPN (DC)' > "$d/out"
+grep -Fx 'UserGroup=present' "$d/out"
+grep -Fx 'CertificatePinList=present' "$d/out"
+if grep -q 'sample-' "$d/out"; then exit 1; fi
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol><UserGroup>a</UserGroup><UserGroup>b</UserGroup>'
+reject 'VPN (DC)'

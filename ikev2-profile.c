@@ -10,6 +10,7 @@
 #include "openconnect-internal.h"
 #endif
 #include "ikev2.h"
+#include <errno.h>
 
 /* A Cisco profile can have SSL and IPsec entries for the same address.
  * Never choose by address. PrimaryProtocol is mixed content: its child
@@ -141,22 +142,43 @@ static int cert_filter(xmlNode *root, struct ikev2_cert_filter *f)
 }
 #endif
 
-/* Return 1 for an exact match, 0 for no match, -1 for ambiguous,
- * unsupported or malformed input. No URL fallback or network access. */
-int ikev2_profile_load(const char *file, const char *name, char **address,
-		       struct ikev2_cert_filter *filter)
+/* AuthenticationTimeout is global in the AnyConnect schema. */
+static int auth_timeout(xmlNode *root)
+{
+	xmlNode *init, *n;
+	char *text, *end;
+	long seconds;
+
+	if (child(root, "ClientInitialization", &init) ||
+	    (init && child(init, "AuthenticationTimeout", &n)))
+		return -1;
+	if (!init || !n)
+		return 12;
+	text = value(n, 0);
+	if (!text)
+		return -1;
+	seconds = strtol(text, &end, 10);
+	if (*end || seconds < 10 || seconds > 120 || strspn(text, "0123456789") != strlen(text))
+		seconds = -1;
+	free(text);
+	return (int)seconds;
+}
+
+static xmlDoc *read_profile(const char *file, int *seconds)
 {
 	xmlDoc *doc;
-	xmlNode *root, *list, *entry, *n, *auth;
-	int ret = -1;
-	char *v = NULL, *found = NULL;
+	xmlNode *root;
 	FILE *fp = fopen(file, "rb");
 	char *buf;
 	size_t len;
 	const size_t limit = 1024 * 1024;
 
-	if (!fp)
-		return -1;
+	*seconds = -1;
+	if (!fp) {
+		if (errno == ENOENT)
+			*seconds = 0;
+		return NULL;
+	}
 	buf = malloc(limit + 1);
 	len = buf ? fread(buf, 1, limit + 1, fp) : 0;
 	if (ferror(fp))
@@ -166,10 +188,39 @@ int ikev2_profile_load(const char *file, const char *name, char **address,
 			XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING) : NULL;
 	free(buf);
 	if (!doc)
-		return -1;
+		return NULL;
 	root = xmlDocGetRootElement(doc);
 	if (doc->intSubset || doc->extSubset || !named(root, "AnyConnectProfile") ||
-	    child(root, "ServerList", &list) || !list)
+	    (*seconds = auth_timeout(root)) < 0) {
+		xmlFreeDoc(doc);
+		return NULL;
+	}
+	return doc;
+}
+
+int ikev2_profile_timeout(const char *file)
+{
+	int seconds;
+	xmlDoc *doc = read_profile(file, &seconds);
+	if (doc)
+		xmlFreeDoc(doc);
+	return seconds;
+}
+
+/* Return 1 for an exact match, 0 for no match, -1 for ambiguous,
+ * unsupported or malformed input. No URL fallback or network access. */
+int ikev2_profile_load(const char *file, const char *name, char **address,
+		       struct ikev2_cert_filter *filter, struct ikev2_profile_info *info)
+{
+	int ret = -1, seconds;
+	xmlDoc *doc = read_profile(file, &seconds);
+	xmlNode *root, *list, *entry, *n, *auth, *group = NULL, *pins = NULL;
+	char *v = NULL, *found = NULL;
+
+	if (!doc)
+		return -1;
+	root = xmlDocGetRootElement(doc);
+	if (child(root, "ServerList", &list) || !list)
 		goto out;
 	for (entry = list->children; entry; entry = entry->next) {
 		if (!named(entry, "HostEntry"))
@@ -183,7 +234,9 @@ int ikev2_profile_load(const char *file, const char *name, char **address,
 		}
 		free(v);
 		v = NULL;
-		if (found || child(entry, "HostAddress", &n) || !n ||
+		if (found || child(entry, "UserGroup", &group) ||
+		    child(entry, "CertificatePinList", &pins) ||
+		    child(entry, "HostAddress", &n) || !n ||
 		    !(found = value(n, 0)) || strpbrk(found, " \t\033") ||
 		    child(entry, "PrimaryProtocol", &n) || !n ||
 		    !(v = value(n, 1)) || strcmp(v, "IPsec") ||
@@ -207,6 +260,11 @@ int ikev2_profile_load(const char *file, const char *name, char **address,
 		fprintf(stderr, _("Certificate matching requires a GnuTLS build\n"));
 		goto out;
 #endif
+	}
+	if (found && info) {
+		info->auth_seconds = seconds;
+		info->has_group = group != NULL;
+		info->has_pins = pins != NULL;
 	}
 	ret = found != NULL;
 	*address = found;

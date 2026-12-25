@@ -13,10 +13,11 @@
 #include <unistd.h>
 #endif
 
-static int profile(const char *file, const char *name, char **address, const char *cert)
+static int profile(const char *file, const char *name, char **address, const char *cert,
+		   struct ikev2_profile_info *info)
 {
 	struct ikev2_cert_filter filter = { 0 };
-	int rc = ikev2_profile_load(file, name, address, cert ? &filter : NULL);
+	int rc = ikev2_profile_load(file, name, address, cert ? &filter : NULL, info);
 
 #ifdef OPENCONNECT_GNUTLS
 	if (rc == 1 && cert && ikev2_cert_check(cert, &filter)) {
@@ -58,7 +59,7 @@ static int installed(const char *dir, const char *name)
 			matches = -1;
 			break;
 		}
-		rc = profile(path, name, &address, NULL);
+		rc = profile(path, name, &address, NULL, NULL);
 		free(address);
 		if (rc < 0 || (rc == 1 && ++matches > 1)) {
 			matches = -1;
@@ -86,11 +87,15 @@ int ikev2_command(int argc, char **argv)
 #endif
 	if ((argc == 3 || argc == 4) && !strcmp(argv[0], "check")) {
 		char *address = NULL;
-		if (profile(argv[1], argv[2], &address, argc == 4 ? argv[3] : NULL) != 1) {
+		struct ikev2_profile_info info;
+		if (profile(argv[1], argv[2], &address, argc == 4 ? argv[3] : NULL, &info) != 1) {
 			fprintf(stderr, _("IPsec profile or certificate check failed\n"));
 			return 1;
 		}
 		printf("HostAddress=%s\nPrimaryProtocol=IPsec\nStandardAuthenticationOnly=false\n", address);
+		printf("AuthenticationTimeout=%u\nUserGroup=%s\nCertificatePinList=%s\n",
+		       info.auth_seconds, info.has_group ? "present" : "absent",
+		       info.has_pins ? "present" : "absent");
 		free(address);
 		if (argc == 4)
 			puts("CertificateMatch=yes");

@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <unistd.h>
+
 /* Test-only scripted peer. Static completion is opt-in. */
 static status_t send_fixture(eap_method_t *method, eap_payload_t **out,
 			     const char *xml)
@@ -135,6 +137,12 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			return FAILED;
 		}
 		DBG1(DBG_IKE, "Test peer verified certificate proof");
+		int delay = lib->settings->get_int(lib->settings,
+			"%s.plugins.eap-oc.test_delay", 0, lib->ns);
+		if (delay > 0 && delay <= 20) {
+			DBG1(DBG_IKE, "Test peer delaying password challenge by %d seconds", delay);
+			sleep(delay);
+		}
 		set_id(method, 43);
 		return send_fixture(method, out,
 			"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"

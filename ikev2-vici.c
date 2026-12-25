@@ -24,6 +24,12 @@ static void negotiation_hint(void *user, char *event, vici_res_t *msg)
 	    !strcmp(line, "parsed IKE_AUTH response 1 [ N(AUTH_FAILED) ]"))
 		fputs(_("First IKE_AUTH reply contained only AUTH_FAILED. No EAP challenge received.\n"), stderr);
 	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "OpenConnect profile authentication timeout expired"))
+		fputs(_("EAP authentication exceeded the profile time limit.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
+		 !strcmp(line, "OpenConnect unsupported profile group or certificate pins"))
+		fputs(_("Native EAP cannot apply this profile's group or certificate pins.\n"), stderr);
+	else if (!strcmp(tag, "IKE") &&
 		 !strcmp(line, "OpenConnect network policy refused"))
 		fputs(_("Local forwarding policy or IPsec selectors rejected the connection.\n"), stderr);
 	else if (!strcmp(tag, "IKE") &&
@@ -48,7 +54,8 @@ int ikev2_vici(const char *name, const char *child, int initiate)
 	char uri[] = "unix:///run/openconnect/charon.vici";
 	char start[] = "initiate", stop[] = "terminate";
 	char child_key[] = "child", log_event[] = "control-log";
-	char ike[] = "ike", fmt[] = "%s", timeout[] = "timeout", ms[] = "15000";
+	char ike[] = "ike", fmt[] = "%s", timeout[] = "timeout", ms_format[] = "%u";
+	unsigned wait_ms = 15000;
 	char empty[] = "", success[] = "success";
 	int rc = 1;
 
@@ -57,6 +64,16 @@ int ikev2_vici(const char *name, const char *child, int initiate)
 		return 1;
 	}
 
+	/* Allow the existing IKE setup budget in addition to the time the
+	 * dedicated daemon may spend waiting for EAP authentication. */
+	if (child) {
+		int seconds = ikev2_profile_timeout(OC_IKE_PROFILE);
+		if (seconds < 0) {
+			fprintf(stderr, _("Cannot read authentication timeout from the IKE profile.\n"));
+			return 1;
+		}
+		wait_ms += (unsigned)seconds * 1000;
+	}
 	vici_init();
 	conn = vici_connect(uri);
 	if (!conn) {
@@ -71,7 +88,7 @@ int ikev2_vici(const char *name, const char *child, int initiate)
 	vici_add_key_valuef(req, ike, fmt, name);
 	if (child)
 		vici_add_key_valuef(req, child_key, fmt, child);
-	vici_add_key_valuef(req, timeout, ms);
+	vici_add_key_valuef(req, timeout, ms_format, wait_ms);
 	res = vici_submit(req, conn);
 	if (!res) {
 		perror("VICI");

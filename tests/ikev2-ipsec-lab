@@ -253,9 +253,17 @@ umask 077
 mkdir /etc/openconnect
 host=server.example
 if [ "$1" = eap-host ]; then host=other.example; fi
+options=
+entry_options=
+case "$1" in
+eap-group) entry_options='<UserGroup>sample</UserGroup>' ;;
+eap-pins) entry_options='<CertificatePinList><Pin>sample</Pin></CertificatePinList>' ;;
+eap-expired) options='<AuthenticationTimeout>10</AuthenticationTimeout>' ;;
+eap-delay-static) options='<AuthenticationTimeout>30</AuthenticationTimeout>' ;;
+esac
 cat >/etc/openconnect/profile.xml <<XML
 <AnyConnectProfile>
-<ClientInitialization>
+<ClientInitialization>$options
 <CertificateMatch>
 <MatchOnlyCertsWithEKU>true</MatchOnlyCertsWithEKU>
 <MatchOnlyCertsWithKU>false</MatchOnlyCertsWithKU>
@@ -267,7 +275,7 @@ cat >/etc/openconnect/profile.xml <<XML
 <Name>O</Name><Pattern>example inc</Pattern></DistinguishedNameDefinition>
 </DistinguishedName></CertificateMatch></ClientInitialization>
 <ServerList><HostEntry><HostName>DC</HostName><HostAddress>$host</HostAddress>
-<PrimaryProtocol>IPsec</PrimaryProtocol></HostEntry></ServerList></AnyConnectProfile>
+<PrimaryProtocol>IPsec</PrimaryProtocol>$entry_options</HostEntry></ServerList></AnyConnectProfile>
 XML
 leaf() {
 	key=/dev/null
@@ -287,7 +295,7 @@ if [ "$1" != eap-filter ]; then leaf matching 'VPN Users'; fi
 if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
 case "$mode" in
-eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*|eap-*-static|eap-static|eap-pushed|eap-short|eap-redirect-denied)
+eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*|eap-*-static|eap-static|eap-pushed|eap-short|eap-expired|eap-redirect-denied)
 	docker exec "$client" cat /etc/swanctl/x509/matching.pem |
 		docker exec -i "$server" sh -ec 'cat >/tmp/expected.pem
 		openssl crl2pkcs7 -nocrl -certfile /tmp/expected.pem -outform DER -out /tmp/expected.p7b'
@@ -302,6 +310,13 @@ configure() {
 mkdir -m 700 /run/openconnect
 plugins="random nonce aes sha1 sha2 hmac kdf curve25519 pem pkcs1 pkcs8 pubkey x509 constraints gmp mgf1"
 extra=
+delay=0
+retry=
+case "$5" in
+eap-expired) delay=11 ;;
+eap-delay-static) delay=16 ;;
+esac
+if [ "$delay" != 0 ]; then retry="retransmit_timeout = 22"; fi
 completion_setting=
 case "$5" in
 eap-static|eap-*-static|eap-redirect-denied) completion_setting="lab_static = yes" ;;
@@ -315,7 +330,7 @@ login_setting=
 if [ "$3" = client ]; then
 	case "$5" in
 	eap-login-off) ;;
-	eap|eap-gateway|eap-redirect|eap-login*|eap-*-static|eap-static|eap-pushed|eap-short|eap-redirect-denied) login_setting="lab_login = yes" ;;
+	eap|eap-gateway|eap-redirect|eap-login*|eap-*-static|eap-static|eap-pushed|eap-short|eap-expired|eap-redirect-denied) login_setting="lab_login = yes" ;;
 	esac
 fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
@@ -399,6 +414,7 @@ swanctl {
   load = $plugins
 }
 charon {
+  $retry
   close_ike_on_child_failure = yes
   load = $plugins kernel-netlink socket-default vici $extra
   plugins {
@@ -407,6 +423,7 @@ charon {
       $proof_setting
       $login_setting
       $completion_setting
+      test_delay = $delay
       $gateway_settings
       test_redirect = $6
     }
@@ -547,6 +564,11 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
 	case "$mode" in
+	eap-group|eap-pins)
+		docker exec "$client" grep -F 'OpenConnect unsupported profile group or certificate pins' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
+		echo "PASS $mode refused before init"
+		exit 0 ;;
 	eap-forward4|eap-forward6|eap-gateway-host|eap-gateway-wide|eap-gateway-dst|eap-gateway-tcp-*)
 		docker exec "$client" grep -F 'OpenConnect network policy refused' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
@@ -575,6 +597,9 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
 		docker exec "$server" grep -F 'Test peer verified login fixture' /tmp/ike.log
 		expected='OpenConnect stopped at unprocessed configuration' ;;
+	eap-expired)
+		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
+		expected='OpenConnect profile authentication timeout expired' ;;
 	eap-short)
 		docker exec "$server" grep -F 'Test peer finished EAP without XML completion' /tmp/ike.log
 		expected='OpenConnect refused incomplete EAP exchange' ;;
@@ -597,7 +622,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
 	case "$mode" in
-	eap-login-off|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
+	eap-expired|eap-login-off|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
 		docker exec "$server" sh -ec 'if grep -q "login fixture" /tmp/ike.log; then exit 1; fi' ;;
 	eap-default|eap-ambiguous|eap-filter|eap-nokey)
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
@@ -631,6 +656,9 @@ fi
 if ! oc negotiate oc-host oc-data; then
 	for node in "$client" "$server"; do docker exec "$node" tail -n 25 /tmp/ike.log; done
 	exit 1
+fi
+if [ "$mode" = eap-delay-static ]; then
+	docker exec "$server" grep -F 'Test peer delaying password challenge by 16 seconds' /tmp/ike.log
 fi
 if [ "$static" = 1 ]; then
 	for stage in 'OpenConnect init' 'certificate proof' 'login fixture' 'static completion ACK'; do
@@ -792,6 +820,10 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-redirect
 	scenario eap-redirect-bad
 	scenario eap-filter
+	scenario eap-group
+	scenario eap-pins
+	scenario eap-delay-static
+	scenario eap-expired
 	scenario eap-host
 	scenario eap-ambiguous
 	scenario eap-login-off
