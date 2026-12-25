@@ -20,6 +20,15 @@ static status_t send_fixture(eap_method_t *method, eap_payload_t **out,
 
 static status_t initiate(eap_method_t *method, eap_payload_t **out)
 {
+	if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_group", FALSE, lib->ns)) {
+		ike_sa_t *sa = charon->bus->get_sa(charon->bus);
+		identification_t *id = sa ? sa->get_other_id(sa) : NULL;
+
+		if (!id || id->get_type(id) != ID_KEY_ID ||
+		    !chunk_equals(id->get_encoding(id), chunk_from_str("*$AnyConnectClient$*")))
+			return FAILED;
+		DBG1(DBG_IKE, "Test peer verified exact group ID bytes");
+	}
 	set_id(method, 41);
 	return send_fixture(method, out,
 		"<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>");

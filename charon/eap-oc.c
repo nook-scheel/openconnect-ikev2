@@ -435,6 +435,13 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	identity = local->get(local, AUTH_RULE_EAP_IDENTITY);
 	if (!identity)
 		identity = sa->get_my_id(sa);
+	/* A shared group marker must never select a personal credential,
+	 * even if explicitly repeated in the EAP configuration. */
+	if (identity && chunk_equals(identity->get_encoding(identity),
+				     chunk_from_str("*$AnyConnectClient$*"))) {
+		DBG1(DBG_IKE, "OpenConnect requires a separate EAP identity for the group marker");
+		return FALSE;
+	}
 	if (!identity || identity->get_type(identity) == ID_ANY ||
 	    !identity->get_encoding(identity).len || identity->contains_wildcards(identity))
 		return FALSE;

@@ -338,7 +338,18 @@ local_id=$3.example
 remote_id=$4.example
 eap_identity=
 secret_id=client.example
+test_group=no
 case "$5" in
+eap-keyid-static|eap-keyid-missing|eap-keyid-repeated)
+	group='keyid:*$AnyConnectClient$*'
+	if [ "$3" = client ]; then
+		local_id=$group
+		if [ "$5" = eap-keyid-repeated ]; then eap_identity="eap_id = $group"; fi
+		if [ "$5" = eap-keyid-static ]; then eap_identity="eap_id = client.example"; fi
+	else
+		remote_id=$group
+		test_group=yes
+	fi ;;
 eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
 	if [ "$3" = client ]; then
 		local_id=group.example
@@ -440,6 +451,7 @@ charon {
       $login_setting
       $completion_setting
       test_delay = $delay
+      test_group = $test_group
       $gateway_settings
       test_redirect = $6
     }
@@ -581,6 +593,12 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
 	case "$mode" in
+	eap-keyid-missing|eap-keyid-repeated)
+		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log
+		docker exec "$client" grep -F 'OpenConnect requires a separate EAP identity' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
+		echo "PASS $mode refused before init"
+		exit 0 ;;
 	eap-group|eap-pins)
 		docker exec "$client" grep -F 'OpenConnect unsupported profile group or certificate pins' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
@@ -680,6 +698,8 @@ if [ "$mode" = eap-delay-static ]; then
 fi
 if [ "$static" = 1 ]; then
 	case "$mode" in
+	eap-keyid-static)
+		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
 	eap-id-static|eap-gateway-tcp-static)
 		sas "$server" | grep -F "remote 'group.example' @" ;;
 	esac
@@ -842,6 +862,9 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-redirect
 	scenario eap-redirect-bad
 	scenario eap-filter
+	scenario eap-keyid-static
+	scenario eap-keyid-missing
+	scenario eap-keyid-repeated
 	scenario eap-id-static
 	scenario eap-id-unmatched
 	scenario eap-login-group-key
