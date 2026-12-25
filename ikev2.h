@@ -9,5 +9,8 @@ struct ikev2_cert_filter {
 };
 int ikev2_cert_check(const char *file, const struct ikev2_cert_filter *filter);
 #endif
+#ifdef HAVE_IKEV2_VICI
+int ikev2_vici(const char *name, int initiate);
+#endif
 int ikev2_command(int argc, char **argv);
 #endif

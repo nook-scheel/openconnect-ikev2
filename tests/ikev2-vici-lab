@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+# Run only in fresh disposable containers. No host network, secrets or sockets.
+set -eu
+binary=$(realpath "${1:?pass the Linux openconnect executable}")
+for scenario in normal mismatch; do
+docker run --rm --network none --cap-add NET_ADMIN -i \
+	-v "$binary:/opt/oc:ro" -e SCENARIO="$scenario" \
+	oc-ike-dev:local sh -s <<'LAB'
+export LD_LIBRARY_PATH=/usr/lib/ipsec
+set -eu
+umask 077
+mkdir -p /run/openconnect
+for dir in x509 x509ca x509ocsp x509aa x509ac x509crl pubkey private rsa ecdsa bliss pkcs8 pkcs12; do mkdir -p /tmp/$dir; done
+psk=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+start_peer() {
+	role=$1 peer=$2 port=$3 dest=$4 socket=$5
+	export STRONGSWAN_CONF=/tmp/$role.conf
+	cat > "$STRONGSWAN_CONF" <<CONF
+swanctl {
+  load = random nonce aes sha1 sha2 hmac kdf curve25519
+}
+charon {
+  load = random nonce aes sha1 sha2 hmac kdf curve25519 kernel-netlink socket-default vici
+  port = $((port-1))
+  port_nat_t = $port
+  plugins {
+    vici {
+      socket = unix://$socket
+    }
+  }
+}
+CONF
+	cat >/tmp/$role.swan <<CONF
+connections {
+  oc-lab {
+    version = 2
+    local_addrs = 127.0.0.1
+    remote_addrs = 127.0.0.1
+    local_port = $port
+    remote_port = $dest
+    childless = force
+    proposals = aes256-sha256-curve25519
+    local {
+      auth = psk
+      id = $role.example
+    }
+    remote {
+      auth = psk
+      id = $peer.example
+    }
+  }
+}
+secrets {
+  ike-test {
+    id-1 = $role.example
+    id-2 = $peer.example
+    secret = 0x$psk
+  }
+}
+CONF
+	stdbuf -oL /usr/lib/ipsec/charon >/tmp/$role.log 2>&1 &
+	for i in $(seq 1 50); do
+		[ ! -S "$socket" ] || break
+		sleep .1
+	done
+	swanctl --load-all --file /tmp/$role.swan --uri unix://$socket
+}
+trap 'if [ "$?" -ne 0 ]; then tail -n 20 /tmp/server.log /tmp/client.log; fi' EXIT
+if /opt/oc --ikev2 negotiate oc-lab; then exit 1; fi
+start_peer server client 16000 15000 /run/server.vici
+# Separate ports and sockets, but both lab daemons use the same compiled pid path.
+mv /run/charon.pid /run/server.pid
+if [ "$SCENARIO" = mismatch ]; then
+	psk=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+fi
+start_peer client server 15000 16000 /run/openconnect/charon.vici
+uri=unix:///run/openconnect/charon.vici
+
+oc() { /opt/oc --ikev2 "$@"; }
+sas() { swanctl --list-sas --uri "$uri"; }
+if oc negotiate 'oc-*'; then exit 1; fi
+if oc negotiate oc-absent; then exit 1; fi
+if [ "$SCENARIO" = normal ]; then
+	oc negotiate oc-lab
+	sas > /tmp/active
+	grep -E '^oc-lab: .*ESTABLISHED, IKEv2,' /tmp/active
+	if grep -q 'INSTALLED' /tmp/active; then exit 1; fi
+	oc release oc-lab
+else
+	if oc negotiate oc-lab; then exit 1; fi
+	grep -E "verification of AUTH payload failed|tried .*shared key.*failed|AUTH_FAILED" /tmp/server.log
+fi
+sas > /tmp/after
+test ! -s /tmp/after
+echo "PASS $SCENARIO"
+LAB
+done

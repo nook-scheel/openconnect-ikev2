@@ -1325,6 +1325,16 @@ AC_CHECK_HEADER([if_tun.h],
 AC_CHECK_HEADER([net/if_utun.h], AC_DEFINE([HAVE_NET_UTUN_H], 1, [Have net/if_utun.h]), ,
 		[#include <sys/types.h>])
 
+AC_ARG_ENABLE([ikev2-vici],
+	AS_HELP_STRING([--enable-ikev2-vici], [Control a dedicated strongSwan daemon via libvici]),
+	[], [enable_ikev2_vici=no])
+AS_IF([test "x$enable_ikev2_vici" = xyes], [
+	AC_CHECK_HEADER([libvici.h], [], [AC_MSG_ERROR([libvici.h required for --enable-ikev2-vici])])
+	AC_CHECK_LIB([vici], [vici_connect], [:], [AC_MSG_ERROR([libvici required for --enable-ikev2-vici])])
+	AC_DEFINE([HAVE_IKEV2_VICI], [1], [Use libvici for IKE negotiation])
+])
+AM_CONDITIONAL([IKEV2_VICI], [test "x$enable_ikev2_vici" = xyes])
+
 AC_ARG_ENABLE([vhost-net],
 	AS_HELP_STRING([--enable-vhost-net],
 		       [Build vhost-net support for tun device acceleration [default=no]]),

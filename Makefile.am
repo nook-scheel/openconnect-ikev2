@@ -35,6 +35,11 @@ openconnect_CFLAGS = $(AM_CFLAGS) $(SSL_CFLAGS) $(DTLS_SSL_CFLAGS) \
 openconnect_LDADD = libopenconnect.la $(SSL_LIBS) $(LIBXML2_LIBS) \
 	$(LIBPROXY_LIBS) $(INTL_LIBS) $(ICONV_LIBS)
 
+if IKEV2_VICI
+openconnect_SOURCES += ikev2-vici.c
+openconnect_LDADD += -lvici
+endif
+
 if OPENCONNECT_WIN32
 openconnect_SOURCES += openconnect.rc
 sbin_SCRIPTS += vpnc-script-win.js
