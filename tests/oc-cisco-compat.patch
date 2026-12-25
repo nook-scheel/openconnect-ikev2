@@ -207,7 +207,50 @@
  				break;
  			default:
  				if (message->get_payload(message, PLV2_EAP))
-@@ -1784,6 +1800,16 @@
+@@ -1531,6 +1547,42 @@
+ 	}
+ }
+ 
++/* Follow a mid-EAP redirect from a queued job: resetting the SA while
++ * processing its own message corrupts the fragment reassembly state. */
++typedef struct {
++	job_t public;
++	ike_sa_id_t *id;
++	identification_t *gateway;
++} oc_redirect_job_t;
++
++METHOD(job_t, oc_redirect_execute, job_requeue_t, oc_redirect_job_t *this)
++{
++	ike_sa_t *sa;
++
++	sa = charon->ike_sa_manager->checkout(charon->ike_sa_manager, this->id);
++	if (sa)
++	{
++		if (sa->handle_redirect(sa, this->gateway))
++		{
++			sa->initiate(sa, NULL, NULL);
++		}
++		charon->ike_sa_manager->checkin(charon->ike_sa_manager, sa);
++	}
++	return JOB_REQUEUE_NONE;
++}
++
++METHOD(job_t, oc_redirect_priority, job_priority_t, oc_redirect_job_t *this)
++{
++	return JOB_PRIO_MEDIUM;
++}
++
++METHOD(job_t, oc_redirect_destroy, void, oc_redirect_job_t *this)
++{
++	this->id->destroy(this->id);
++	this->gateway->destroy(this->gateway);
++	free(this);
++}
++
+ METHOD(task_t, process_i, status_t,
+ 	private_ike_auth_t *this, message_t *message)
+ {
+@@ -1784,6 +1836,25 @@
  	}
  	if (this->expect_another_auth || this->do_another_auth || this->my_auth)
  	{
@@ -216,10 +259,19 @@
 +			lib->settings->get_bool(lib->settings,
 +							"%s.plugins.eap-oc.cisco_client", FALSE, lib->ns))
 +		{
-+			/* handle_redirect() resets the task manager and migrates this
-+			 * task; returning SUCCESS would destroy the migrated task. */
-+			this->ike_sa->handle_redirect(this->ike_sa, this->redirect_to);
-+			return NEED_MORE;
++			oc_redirect_job_t *job;
++			ike_sa_id_t *id = this->ike_sa->get_id(this->ike_sa);
++
++			INIT(job,
++				.public = {
++					.execute = oc_redirect_execute,
++					.get_priority = oc_redirect_priority,
++					.destroy = oc_redirect_destroy,
++				},
++				.id = id->clone(id),
++				.gateway = this->redirect_to->clone(this->redirect_to),
++			);
++			lib->processor->queue_job(lib->processor, (job_t*)job);
 +		}
  		return NEED_MORE;
  	}
