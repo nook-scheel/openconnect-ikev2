@@ -207,8 +207,8 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			"</form></auth></config-auth>");
 	}
 	if (reply.id != 41 ||
-	    reply.data[0] || reply.data[1] || reply.data[2] ||
-	    reply.data[3] != reply.len - 4 ||
+	    reply.data[0] || reply.data[1] ||
+	    reply.data[2] * 256U + reply.data[3] != reply.len - 4 ||
 	    oc_agg_read(&xml, (char *)reply.data + 4, reply.len - 4, OC_AGG_IKE))
 		return FAILED;
 	root = xmlDocGetRootElement(xml.doc);
@@ -216,9 +216,21 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	xmlChar *version = xmlNodeGetContent(xml.first);
 	ok = xmlStrEqual(type, BAD_CAST "init") &&
 	     xmlStrEqual(xml.first->name, BAD_CAST "version") &&
-	     xmlStrEqual(version, BAD_CAST "OpenConnect") && !xml.first->next;
+	     xmlStrEqual(version, BAD_CAST "OpenConnect");
 	xmlFree(type);
 	xmlFree(version);
+	if (ok) {
+		/* The client identity follows the version element. */
+		xmlNode *extra;
+		for (extra = xml.first->next; extra; extra = extra->next) {
+			if (xmlStrEqual(extra->name, BAD_CAST "device-id") ||
+			    xmlStrEqual(extra->name, BAD_CAST "mac-address-list") ||
+			    xmlStrEqual(extra->name, BAD_CAST "capabilities"))
+				continue;
+			ok = FALSE;
+			break;
+		}
+	}
 	oc_agg_release(&xml);
 	if (!ok)
 		return FAILED;
