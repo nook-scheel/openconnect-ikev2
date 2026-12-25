@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-only
+set -eu
+oc="${top_builddir:-..}/openconnect${EXEEXT:-}"
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+write_profile() {
+ cat > "$d/profile.xml" <<XML
+<AnyConnectProfile xmlns="http://schemas.xmlsoap.org/encoding/"><ServerList>
+<HostEntry><HostName>VPN (SSL)</HostName><HostAddress>vpn.example.org</HostAddress></HostEntry>
+<HostEntry><HostAddress>vpn.example.org</HostAddress><HostName> VPN (DC) </HostName>
+$1</HostEntry>${2:-}
+</ServerList></AnyConnectProfile>
+XML
+}
+check() { "$oc" --ikev2 check "$d/profile.xml" "$1"; }
+reject() {
+ rc=0
+ check "$1" >"$d/out" 2>"$d/err" || rc=$?
+ test "$rc" = 1 && test ! -s "$d/out" || { echo "unexpected exit $rc for $1"; exit 1; }
+}
+write_profile '<PrimaryProtocol>IPsec
+ <StandardAuthenticationOnly>false</StandardAuthenticationOnly>
+</PrimaryProtocol>'
+check 'VPN (DC)' > "$d/out"
+grep -Fx 'HostAddress=vpn.example.org' "$d/out"
+grep -Fx 'PrimaryProtocol=IPsec' "$d/out"
+reject 'VPN (SSL)'
+reject 'vpn.example.org'
+reject 'VPN'
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+check 'VPN (DC)'
+for p in '' '<PrimaryProtocol>SSL</PrimaryProtocol>' \
+ '<PrimaryProtocol>IPsec<StandardAuthenticationOnly>true</StandardAuthenticationOnly></PrimaryProtocol>' \
+ '<PrimaryProtocol>IPsec</PrimaryProtocol><PrimaryProtocol>SSL</PrimaryProtocol>' \
+ '<PrimaryProtocol>IPsec</PrimaryProtocol><HostAddress>second.example.org</HostAddress>'; do
+ write_profile "$p"
+ reject 'VPN (DC)'
+done
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>' '<HostEntry><HostName>VPN (DC)</HostName></HostEntry>'
+reject 'VPN (DC)'
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+printf '%s\n' '<!DOCTYPE AnyConnectProfile>' > "$d/bad"
+cat "$d/profile.xml" >> "$d/bad"
+mv "$d/bad" "$d/profile.xml"
+reject 'VPN (DC)'
+echo '<broken' > "$d/profile.xml"
+reject 'VPN (DC)'
+write_profile '<PrimaryProtocol>IPsec</PrimaryProtocol>'
+if "$oc" --xmlconfig="$d/profile.xml" --non-inter 'VPN (DC)' </dev/null >"$d/out" 2>"$d/err"; then
+ exit 1
+fi
+grep -F -- '--ikev2 check' "$d/err"
+if "$oc" --ikev2 connect 'VPN (DC)' </dev/null; then
+ exit 1
+fi
+write_profile '<PrimaryProtocol>IPsec<StandardAuthenticationOnly>0</StandardAuthenticationOnly></PrimaryProtocol>'
+check 'VPN (DC)'
+write_profile '<PrimaryProtocol>IPsec<StandardAuthenticationOnly>false</StandardAuthenticationOnly><StandardAuthenticationOnly>false</StandardAuthenticationOnly></PrimaryProtocol>'
+reject 'VPN (DC)'
+dd if=/dev/zero of="$d/profile.xml" bs=1024 count=1025 2>/dev/null
+reject 'VPN (DC)'
