@@ -8,6 +8,17 @@
  	{PLV2_VENDOR_ID,				0,	MAX_VID_PAYLOADS,		FALSE,	FALSE},
  	{PL_UNKNOWN,					0,  MAX_UNKNOWN_PAYLOADS,   FALSE,  FALSE},
  };
+--- a/src/libcharon/encoding/generator.c
++++ b/src/libcharon/encoding/generator.c
+@@ -458,6 +458,8 @@
+ 	}
+ 
+ 	this->data_struct = payload;
++	/* IKEv1-style attribute state must not leak into IKEv2 attribute payloads */
++	this->attribute_format = FALSE;
+ 
+ 	/* each payload has its own encoding rules */
+ 	rule_count = payload->get_encoding_rules(payload, &rules);
 --- a/src/libcharon/sa/ikev2/tasks/ike_vendor.c
 +++ b/src/libcharon/sa/ikev2/tasks/ike_vendor.c
 @@ -97,13 +97,19 @@
@@ -15,21 +26,21 @@
  	{ "strongSwan", EXT_STRONGSWAN, "send_vendor_id", FALSE, 16,
  	  "\x88\x2f\xe5\x6d\x6f\xd2\x0d\xbc\x22\x51\x61\x3b\x2e\xbe\x5b\xeb"},
 -	{ "Cisco Delete Reason", 0, NULL, FALSE, 0,
-+	{ "Cisco Delete Reason", 0, "plugins.eap-oc.cisco_delete_reason", FALSE, 0,
++	{ "Cisco Delete Reason", 0, "eap_oc_cisco_delete_reason", FALSE, 0,
  	  "CISCO-DELETE-REASON" },
  	{ "Cisco FlexVPN Supported", 0, "cisco_flexvpn", FALSE, 0,
  	  "FLEXVPN-SUPPORTED" },
 -	{ "Cisco Copyright (c) 2009", 0, NULL, FALSE, 0,
-+	{ "Cisco Copyright (c) 2009", 0, "plugins.eap-oc.cisco_copyright", FALSE, 0,
++	{ "Cisco Copyright (c) 2009", 0, "eap_oc_cisco_copyright", FALSE, 0,
  	  "CISCO(COPYRIGHT)&Copyright (c) 2009 Cisco Systems, Inc." },
 -	{ "FRAGMENTATION", 0, NULL, FALSE, 16,
-+	{ "Cisco AnyConnect EAP", 0, "plugins.eap-oc.cisco_anyconnect_eap", FALSE, 0,
++	{ "Cisco AnyConnect EAP", 0, "eap_oc_cisco_anyconnect_eap", FALSE, 0,
 +	  "CISCO-ANYCONNECT-EAP" },
-+	{ "Cisco GRE Mode", 0, "plugins.eap-oc.cisco_gre_mode", FALSE, 15,
++	{ "Cisco GRE Mode", 0, "eap_oc_cisco_gre_mode", FALSE, 15,
 +	  "CISCO-GRE-MODE\x03" },
-+	{ "Cisco NGE Level", 0, "plugins.eap-oc.cisco_nge_level", FALSE, 16,
++	{ "Cisco NGE Level", 0, "eap_oc_cisco_nge_level", FALSE, 16,
 +	  "CISCO-NGE-LEVEL\x03" },
-+	{ "FRAGMENTATION", 0, "plugins.eap-oc.cisco_fragmentation", FALSE, 16,
++	{ "FRAGMENTATION", 0, "eap_oc_cisco_fragmentation", FALSE, 16,
  	  "\x40\x48\xb7\xd5\x6e\xbc\xe8\x85\x25\xe7\xde\x7f\x00\xd6\xc2\xd3"},
  	{ "MS NT5 ISAKMPOAKLEY v7", 0, NULL, FALSE, 20,
  	  "\x1e\x2b\x51\x69\x05\x99\x1c\x7d\x7c\x96\xfc\xbf\xb5\x87\xe4\x61\x00\x00\x00\x07"},

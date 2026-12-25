@@ -319,6 +319,7 @@ esac
 if [ "$delay" != 0 ]; then retry="retransmit_timeout = 22"; fi
 completion_setting=
 cisco_settings=
+cisco_vid_settings=
 case "$5" in
 eap-static|eap-*-static|eap-redirect-denied) completion_setting="lab_static = yes" ;;
 eap-short)
@@ -374,13 +375,13 @@ eap-cisco-static)
 	if [ "$3" = client ]; then
 		local_id=$group
 		eap_identity="eap_id = client.example"
+		cisco_vid_settings="eap_oc_cisco_delete_reason = yes
+  eap_oc_cisco_copyright = yes
+  eap_oc_cisco_anyconnect_eap = yes
+  eap_oc_cisco_gre_mode = yes
+  eap_oc_cisco_nge_level = yes
+  eap_oc_cisco_fragmentation = yes"
 		cisco_settings="cisco_client = yes
-      cisco_delete_reason = yes
-      cisco_copyright = yes
-      cisco_anyconnect_eap = yes
-      cisco_gre_mode = yes
-      cisco_nge_level = yes
-      cisco_fragmentation = yes
       app_version = AnyConnect Linux_64 4.6.03049"
 	else
 		remote_id=$group
@@ -482,6 +483,7 @@ swanctl {
 }
 charon {
   $retry
+  $cisco_vid_settings
   close_ike_on_child_failure = yes
   load = $plugins kernel-netlink socket-default vici $extra
   plugins {
