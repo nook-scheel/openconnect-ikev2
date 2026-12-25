@@ -781,10 +781,18 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event == OC_AGG_COMPLETE) {
 		/* Restrict this experimental completion profile to the test domain.
-		 * No negotiation or fallback from a key-generating method. */
+		 * No negotiation or fallback from a key-generating method. The DN
+		 * form names only the lab gateway from the eap-dn-static scenario. */
 		chunk_t fqdn = m->server->get_encoding(m->server);
+		identification_t *lab_dn =
+			identification_create_from_string("CN=gateway.example");
+		bool lab_peer = chunk_equals(fqdn, chunk_from_str("server.example")) ||
+			(lab_dn && m->server->equals(m->server, lab_dn));
+
+		if (lab_dn)
+			lab_dn->destroy(lab_dn);
 		if (!m->login_sent || !authenticated_server(sa, m->server) ||
-		    !chunk_equals(fqdn, chunk_from_str("server.example")) ||
+		    !lab_peer ||
 		    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static",
 					     FALSE, lib->ns))
 			return FAILED;
