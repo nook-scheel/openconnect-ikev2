@@ -334,6 +334,22 @@ if [ "$3" = client ]; then
 	esac
 fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
+local_id=$3.example
+remote_id=$4.example
+eap_identity=
+secret_id=client.example
+case "$5" in
+eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
+	if [ "$3" = client ]; then
+		local_id=group.example
+		eap_identity="eap_id = client.example"
+	else
+		remote_id=group.example
+	fi
+	if [ "$5" = eap-login-group-key ]; then secret_id=group.example; fi ;;
+eap-id-unmatched)
+	if [ "$3" = client ]; then eap_identity="eap_id = other.example"; fi ;;
+esac
 local_auth=pubkey
 remote_auth=pubkey
 local_cert="certs = local.pem"
@@ -443,12 +459,13 @@ connections {
     proposals = aes256-sha256-curve25519
     local {
       auth = $local_auth
-      id = $3.example
+      id = $local_id
+      $eap_identity
       $local_cert
     }
     remote {
       auth = $remote_auth
-      id = $4.example
+      id = $remote_id
       $peer_cert
     }
     children {
@@ -480,7 +497,7 @@ if [ "$3" = client ] && { [ -n "$login_setting" ] || [ "$5" = eap-login-off ]; }
 	cat >>/etc/swanctl/swanctl.conf <<CONF
 secrets {
   eap-lab {
-    id-1 = client.example
+    id-1 = $secret_id
     id-2 = $remote
     secret = $value
   }
@@ -490,7 +507,7 @@ CONF
 		cat >>/etc/swanctl/swanctl.conf <<CONF
 secrets {
   eap-second {
-    id-1 = client.example
+    id-1 = $secret_id
     id-2 = server.example
     secret = 0x74657374
   }
@@ -605,7 +622,8 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		expected='OpenConnect refused incomplete EAP exchange' ;;
 	eap-login-off)
 		expected='OpenConnect stopped at password form' ;;
-	eap-login-missing|eap-login-other|eap-login-ambiguous)
+	eap-login-group-key|eap-login-missing|eap-login-other|eap-login-ambiguous)
+		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
 		expected='OpenConnect requires a unique EAP key for both identities' ;;
 	eap-login-bad)
 		docker exec "$server" grep -F 'Test peer rejected login fixture' /tmp/ike.log
@@ -617,14 +635,14 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	eap-default) expected='OpenConnect certificate proof unavailable' ;;
 	eap-nokey) expected='OpenConnect matching private key unavailable' ;;
 	eap-ambiguous) expected='OpenConnect ambiguous client certificate' ;;
-	eap-filter) expected='OpenConnect certificate selection refused' ;;
+	eap-id-unmatched|eap-filter) expected='OpenConnect certificate selection refused' ;;
 	*) exit 1 ;;
 	esac
 	docker exec "$client" grep -F "$expected" /tmp/ike.log
 	case "$mode" in
-	eap-expired|eap-login-off|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
+	eap-expired|eap-login-off|eap-login-group-key|eap-login-missing|eap-login-other|eap-login-ambiguous|eap-wrong-key)
 		docker exec "$server" sh -ec 'if grep -q "login fixture" /tmp/ike.log; then exit 1; fi' ;;
-	eap-default|eap-ambiguous|eap-filter|eap-nokey)
+	eap-default|eap-ambiguous|eap-id-unmatched|eap-filter|eap-nokey)
 		if docker exec "$client" grep -q 'OpenConnect matched client' /tmp/ike.log; then exit 1; fi
 		;;
 	esac
@@ -661,6 +679,10 @@ if [ "$mode" = eap-delay-static ]; then
 	docker exec "$server" grep -F 'Test peer delaying password challenge by 16 seconds' /tmp/ike.log
 fi
 if [ "$static" = 1 ]; then
+	case "$mode" in
+	eap-id-static|eap-gateway-tcp-static)
+		sas "$server" | grep -F "remote 'group.example' @" ;;
+	esac
 	for stage in 'OpenConnect init' 'certificate proof' 'login fixture' 'static completion ACK'; do
 		docker exec "$server" grep -F "Test peer verified $stage" /tmp/ike.log
 	done
@@ -820,6 +842,9 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-redirect
 	scenario eap-redirect-bad
 	scenario eap-filter
+	scenario eap-id-static
+	scenario eap-id-unmatched
+	scenario eap-login-group-key
 	scenario eap-group
 	scenario eap-pins
 	scenario eap-delay-static

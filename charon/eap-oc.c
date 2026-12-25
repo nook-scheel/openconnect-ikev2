@@ -15,7 +15,7 @@ struct method {
 #ifndef OC_TEST_RESPONDER
 	struct ikev2_cert_filter filter;
 	struct ikev2_bundle bundle;
-	identification_t *server;
+	identification_t *server, *credential_id;
 	uint32_t sa_id;
 	timeval_t deadline;
 	bool proof_sent, login_sent;
@@ -86,6 +86,7 @@ static void dispose(eap_method_t *method)
 	free(m->bundle.data);
 	ikev2_filter_clear(&m->filter);
 	DESTROY_IF(m->server);
+	DESTROY_IF(m->credential_id);
 #endif
 	free(m);
 }
@@ -392,7 +393,8 @@ static bool authenticated_server(ike_sa_t *sa, identification_t *server)
  * profile name or the server identity from the EAP challenge. */
 static bool bind_profile(struct method *m, ike_sa_t *sa)
 {
-	identification_t *server = sa->get_other_id(sa);
+	identification_t *server = sa->get_other_id(sa), *identity;
+	auth_cfg_t *local;
 	struct ikev2_profile_info info;
 	char *name, *host = NULL;
 	chunk_t fqdn;
@@ -424,15 +426,27 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 		return FALSE;
 	}
 	m->sa_id = sa->get_unique_id(sa);
+	/* IDi may select a connection profile shared by several users. Bind
+	 * both credentials to the local EAP identity, even if the responder
+	 * starts the expanded method without an EAP-Identity request. */
+	local = sa->get_auth_cfg(sa, TRUE);
+	if (!local)
+		return FALSE;
+	identity = local->get(local, AUTH_RULE_EAP_IDENTITY);
+	if (!identity)
+		identity = sa->get_my_id(sa);
+	if (!identity || identity->get_type(identity) == ID_ANY ||
+	    !identity->get_encoding(identity).len || identity->contains_wildcards(identity))
+		return FALSE;
+	m->credential_id = identity->clone(identity);
 	m->server = server->clone(server);
 	if (sa->get_redirected_from(sa))
 		DBG1(DBG_IKE, "OpenConnect verified profile identity after IKE redirect");
 	return m->server != NULL;
 }
 
-static certificate_t *select_leaf(ike_sa_t *sa, const struct ikev2_cert_filter *filter)
+static certificate_t *select_leaf(identification_t *client, const struct ikev2_cert_filter *filter)
 {
-	identification_t *client = sa->get_my_id(sa);
 	certificate_t *cert, *leaf = NULL;
 	enumerator_t *certs;
 
@@ -580,12 +594,11 @@ static shared_key_t *login_key(identification_t *client, identification_t *serve
 
 static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **out)
 {
-	identification_t *client = sa->get_my_id(sa);
 	shared_key_t *key;
 	chunk_t user = chunk_empty, password, wire;
 	int len;
 
-	if (!m->proof_sent || !client || !authenticated_server(sa, m->server) ||
+	if (!m->proof_sent || !m->credential_id || !authenticated_server(sa, m->server) ||
 	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_login", FALSE, lib->ns)) {
 		DBG1(DBG_IKE, "OpenConnect stopped at password form");
 		return FAILED;
@@ -598,7 +611,7 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 			return FAILED;
 		user = chunk_create((uint8_t *)name, strlen(name));
 	}
-	key = login_key(client, m->server);
+	key = login_key(m->credential_id, m->server);
 	if (!key) {
 		DBG1(DBG_IKE, "OpenConnect requires a unique EAP key for both identities");
 		return FAILED;
@@ -671,7 +684,7 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			DBG1(DBG_IKE, "OpenConnect stopped at unprocessed configuration");
 		if (m->exchange.agg.event == OC_AGG_CERTIFICATE) {
 			DBG1(DBG_IKE, "OpenConnect received certificate challenge");
-			m->leaf = select_leaf(sa, &m->filter);
+			m->leaf = select_leaf(m->credential_id, &m->filter);
 			if (!m->leaf)
 				DBG1(DBG_IKE, "OpenConnect certificate selection refused");
 			else
