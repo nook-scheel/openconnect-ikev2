@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Run inside the lab image, in the root of the OpenConnect source tree.
+set -eu
+sw=/opt/strongswan
+for role in peer responder; do
+	flag=
+	if [ "$role" = responder ]; then flag=-DOC_TEST_RESPONDER; fi
+	cc -Wall -Werror -fPIC -shared -Wl,-z,defs -I"$sw" -include "$sw/config.h" \
+		-I"$sw/src/libstrongswan" -I"$sw/src/libcharon" -I"$sw/src/libipsec" \
+		$(pkg-config --cflags libxml-2.0) $flag charon/eap-oc.c \
+		ike-eap.c eap-anyconnect.c agg-auth.c -L/usr/lib/ipsec \
+		-lcharon -lstrongswan $(pkg-config --libs libxml-2.0) -o "/out/oc-$role.so"
+done

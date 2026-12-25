@@ -1,11 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 #include <config.h>
 #include <errno.h>
+#include <string.h>
 #include "eap-anyconnect.h"
-
-/* Experimental wire format, documented in IKEV2.md. */
-#define CISCO_PEN 9
-#define AC_METHOD 0x44425250
 
 int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 {
@@ -22,7 +19,7 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 	if (p.code == OC_EAP_FAILURE)
 		return -EACCES;
 	if (p.code != OC_EAP_REQUEST || p.type != 254 ||
-	    p.vendor != CISCO_PEN || p.method != AC_METHOD)
+	    p.vendor != OC_AC_PEN || p.method != OC_AC_METHOD)
 		return -EINVAL;
 	if (next.agg.event != OC_AGG_START && p.id == next.id)
 		return -EINVAL;
@@ -43,4 +40,32 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 	next.id = p.id;
 	*state = next;
 	return 0;
+}
+
+int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
+{
+	static const char xml[] =
+		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version></config-auth>";
+	const size_t size = sizeof(xml) - 1;
+	uint8_t tlv[4 + sizeof(xml) - 1] = { 0, 0, size >> 8, size & 255 };
+	uint8_t payload[16 + sizeof(tlv)];
+	struct oc_eap_packet request = {
+		.code = OC_EAP_REQUEST, .type = 254, .vendor = OC_AC_PEN,
+		.method = OC_AC_METHOD,
+	};
+	int len;
+
+	if (!state || !out || state->agg.event != OC_AGG_HELLO)
+		return -EINVAL;
+	request.id = state->id;
+	memcpy(tlv + 4, xml, size);
+	len = oc_ike_eap_reply(&request, tlv, sizeof(tlv), payload, sizeof(payload));
+	if (len < 0)
+		return len;
+	/* libcharon supplies its own generic payload header. */
+	if (capacity < (size_t)len - 4)
+		return -ENOSPC;
+	memcpy(out, payload + 4, len - 4);
+	return len - 4;
 }

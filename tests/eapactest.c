@@ -48,6 +48,9 @@ int main(void)
 	const uint8_t failure[] = {4, 0, 0, 4};
 	const uint8_t success[] = {3, 0, 0, 4};
 	size_t i, n;
+	struct oc_eap_packet reply;
+	int len;
+	CHECK(oc_eap_ac_init(&s, buf, sizeof(buf)) == -EINVAL);
 
 	n = packet(buf, 255, HELLO);
 	for (i = 0; i < n; i++)
@@ -61,6 +64,12 @@ int main(void)
 	}
 	CHECK(!oc_eap_ac_request(&s, buf, n));
 	CHECK(s.agg.event == OC_AGG_HELLO && s.id == 255);
+	len = oc_eap_ac_init(&s, buf, sizeof(buf));
+	CHECK(len > 16 && !oc_eap_read(&reply, buf, len));
+	CHECK(reply.code == OC_EAP_RESPONSE && reply.id == 255 && reply.type == 254);
+	CHECK(reply.vendor == 9 && reply.method == 0x44425250 && reply.len == len - 12U);
+	CHECK(!reply.data[0] && !reply.data[1] && !reply.data[2] && reply.data[3] == len - 16);
+	CHECK(oc_eap_ac_init(&s, buf, len - 1) == -ENOSPC);
 	stale = s;
 	n = packet(buf, 255, CERT);
 	CHECK(oc_eap_ac_request(&stale, buf, n) < 0 && stale.agg.event == OC_AGG_STOP);

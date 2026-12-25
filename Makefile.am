@@ -202,7 +202,7 @@ EXTRA_DIST = AUTHORS version.sh COPYING.LGPL openconnect.ico $(POTFILES) opencon
 EXTRA_DIST += json/AUTHORS json/LICENSE json/json.c json/json.h libopenconnect5.symbols gensymbols.sed
 EXTRA_DIST += $(shell cd "$(top_srcdir)" && \
 		git ls-tree HEAD -r --name-only -- android/ java/ trojans/ bash/ 2>/dev/null)
-EXTRA_DIST += Makefile.dlldeps
+EXTRA_DIST += Makefile.dlldeps charon/eap-oc.c
 
 DISTCLEANFILES = $(pkgconfig_DATA) version.c
 

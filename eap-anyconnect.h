@@ -4,6 +4,10 @@
 #include "agg-auth.h"
 #include "ike-eap.h"
 
+/* Experimental wire identifiers, documented in IKEV2.md. */
+#define OC_AC_PEN 9
+#define OC_AC_METHOD 0x44425250
+
 struct oc_eap_ac {
 	struct oc_agg_exchange agg;
 	uint8_t id;
@@ -13,4 +17,6 @@ struct oc_eap_ac {
  * handling. A zero return only identifies the next XML challenge. The peer
  * is responsible for handling policy data before releasing the input. */
 int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len);
+/* Minimal client introduction in raw EAP format. No credentials. */
+int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity);
 #endif
