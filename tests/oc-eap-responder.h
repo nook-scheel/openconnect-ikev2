@@ -37,23 +37,52 @@ static status_t initiate(eap_method_t *method, eap_payload_t **out)
 		"<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>");
 }
 
+/* The init document is client-specific; accept any well-formed one with
+ * the expected root and type, then locate the proof fields by length. */
+static bool valid_init(const uint8_t *data, size_t len)
+{
+	xmlDoc *doc;
+	xmlNode *root;
+	xmlAttr *a;
+	bool type = FALSE, version = FALSE;
+
+	if (memchr(data, 0, len))
+		return FALSE;
+	doc = xmlReadMemory((const char *)data, len, NULL, NULL,
+			    XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+	if (!doc)
+		return FALSE;
+	root = xmlDocGetRootElement(doc);
+	if (root && !xmlStrcmp(root->name, (xmlChar *)"config-auth")) {
+		for (a = root->properties; a; a = a->next) {
+			xmlChar *v = xmlNodeListGetString(doc, a->children, 1);
+			if (!xmlStrcmp(a->name, (xmlChar *)"type"))
+				type = v && !xmlStrcmp(v, (xmlChar *)"init");
+			if (!xmlStrcmp(a->name, (xmlChar *)"aggregate-auth-version"))
+				version = v && !xmlStrcmp(v, (xmlChar *)"2");
+			xmlFree(v);
+		}
+	}
+	xmlFreeDoc(doc);
+	return type && version;
+}
+
 static bool verify_response(struct method *m, struct oc_eap_packet *reply)
 {
-	struct oc_eap_ac init = { .agg.event = OC_AGG_HELLO, .id = 42 };
-	uint8_t prefix[256];
 	const uint8_t *p;
 	size_t left, n;
-	int len = oc_eap_ac_init(&init, prefix, sizeof(prefix));
 	certificate_t *cert;
 	public_key_t *pub;
 	FILE *file;
 	bool ok = FALSE;
 
-	if (!m->signed_octets.len || len <= 12 || reply->len < (size_t)len - 12 ||
-	    memcmp(reply->data, prefix + 12, len - 12))
+	if (!m->signed_octets.len || reply->len < 4)
 		return FALSE;
-	p = reply->data + (len - 12);
-	left = reply->len - (len - 12);
+	n = reply->data[2] * 256U + reply->data[3];
+	if (!n || n > reply->len - 4 || !valid_init(reply->data + 4, n))
+		return FALSE;
+	p = reply->data + 4 + n;
+	left = reply->len - 4 - n;
 	if (left < 4 || p[0] || p[1] != 3)
 		return FALSE;
 	n = p[2] * 256U + p[3];

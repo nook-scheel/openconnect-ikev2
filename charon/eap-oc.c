@@ -761,7 +761,7 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	struct method *m = (struct method *)method;
 	ike_sa_t *sa = charon->bus->get_sa(charon->bus);
 	chunk_t data = in->get_data(in);
-	uint8_t payload[256];
+	uint8_t payload[2048];
 	int len;
 
 	/* A new request after ACK invalidates that completion. */

@@ -2,6 +2,10 @@
 #include <config.h>
 #include <errno.h>
 #include <stdio.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/utsname.h>
 #include <libxml/chvalid.h>
 #include <string.h>
 #include "eap-anyconnect.h"
@@ -59,18 +63,100 @@ static void xml_header(uint8_t *out, uint8_t id, size_t total)
 	memcpy(out, header, sizeof(header));
 }
 
+static void read_trimmed(const char *path, char *out, size_t cap)
+{
+	FILE *f = fopen(path, "re");
+	size_t n;
+
+	if (!f)
+		return;
+	n = fread(out, 1, cap - 1, f);
+	fclose(f);
+	while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' '))
+		n--;
+	out[n] = 0;
+}
+
+/* Keep XML attribute values well-formed even from unexpected local input. */
+static void sanitize(char *s)
+{
+	for (; *s; s++)
+		if (*s == '"' || *s == '&' || *s == '<' || *s == '>' || !isprint((unsigned char)*s))
+			*s = '.';
+}
+
+static void client_identity(char *computer, size_t computer_cap,
+			    char *devtype, size_t devtype_cap,
+			    char *platform, size_t platform_cap,
+			    char *mac, size_t mac_cap)
+{
+	struct utsname uts;
+	struct dirent *de;
+	DIR *dir;
+
+	if (!gethostname(computer, computer_cap - 1))
+		computer[computer_cap - 1] = 0;
+	sanitize(computer);
+	read_trimmed("/sys/class/dmi/id/product_name", devtype, devtype_cap);
+	if (!*devtype)
+		snprintf(devtype, devtype_cap, "unknown");
+	sanitize(devtype);
+	if (!uname(&uts)) {
+		snprintf(platform, platform_cap, "%s %s %s %s",
+			 uts.sysname, uts.release, uts.version, uts.machine);
+		sanitize(platform);
+	}
+	dir = opendir("/sys/class/net");
+	if (dir) {
+		while ((de = readdir(dir))) {
+			char path[128];
+
+			if (!strcmp(de->d_name, "lo") || de->d_name[0] == '.')
+				continue;
+			snprintf(path, sizeof(path), "/sys/class/net/%.100s/address", de->d_name);
+			read_trimmed(path, mac, mac_cap);
+			if (strlen(mac) == 17) {
+				for (char *p = mac; *p; p++)
+					if (*p == ':')
+						*p = '-';
+				break;
+			}
+			*mac = 0;
+		}
+		closedir(dir);
+	}
+	if (!*mac)
+		snprintf(mac, mac_cap, "00-00-00-00-00-00");
+}
+
 static int init_frame(uint8_t id, uint8_t *out, size_t capacity)
 {
-	static const char xml[] =
-		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
-		"<version who=\"vpn\">OpenConnect</version></config-auth>";
-	const size_t total = XML_OFFSET + sizeof(xml) - 1;
+	char computer[64] = "unknown", devtype[64] = "unknown";
+	char platform[512] = "unknown", mac[18] = "00-00-00-00-00-00";
+	int xml_len;
 
-	if (capacity < total)
+	client_identity(computer, sizeof(computer), devtype, sizeof(devtype),
+			platform, sizeof(platform), mac, sizeof(mac));
+	if (capacity <= XML_OFFSET)
 		return -ENOSPC;
-	xml_header(out, id, total);
-	memcpy(out + XML_OFFSET, xml, sizeof(xml) - 1);
-	return (int)total;
+	xml_len = snprintf((char *)out + XML_OFFSET, capacity - XML_OFFSET,
+		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version>"
+		"<device-id computer-name=\"%s\" device-type=\"%s\" "
+		"platform-version=\"%s\" unique-id=\"%s\">linux-64</device-id>"
+		"<mac-address-list><mac-address public-interface=\"true\">%s</mac-address>"
+		"</mac-address-list><capabilities><auth-method>multiple-cert</auth-method>"
+		"<auth-method>single-sign-on</auth-method>"
+		"<auth-method>single-sign-on-v2</auth-method></capabilities></config-auth>",
+		computer, devtype, platform,
+		/* the lab container client derived no persistent identifier either */
+		"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+		mac);
+	if (xml_len <= 0 || (size_t)xml_len >= capacity - XML_OFFSET)
+		return -ENOSPC;
+	xml_header(out, id, XML_OFFSET + xml_len);
+	return XML_OFFSET + xml_len;
 }
 
 int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)

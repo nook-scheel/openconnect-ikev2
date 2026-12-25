@@ -86,7 +86,7 @@ static int login_test(struct oc_eap_ac s)
 int main(void)
 {
 	struct oc_eap_ac s = { 0 }, stale;
-	uint8_t buf[512];
+	uint8_t buf[2048];
 	const uint8_t failure[] = {4, 0, 0, 4};
 	const uint8_t success[] = {3, 0, 0, 4};
 	size_t i, n;
