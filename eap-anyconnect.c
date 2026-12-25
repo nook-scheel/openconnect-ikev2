@@ -196,7 +196,7 @@ int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 			  const uint8_t *proof, size_t proof_len,
 			  uint8_t *out, size_t capacity)
 {
-	uint8_t prefix[256];
+	uint8_t prefix[2048];
 	size_t total;
 	int len;
 
