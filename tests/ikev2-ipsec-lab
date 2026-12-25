@@ -318,6 +318,7 @@ eap-delay-static) delay=16 ;;
 esac
 if [ "$delay" != 0 ]; then retry="retransmit_timeout = 22"; fi
 completion_setting=
+cisco_settings=
 case "$5" in
 eap-static|eap-*-static|eap-redirect-denied) completion_setting="lab_static = yes" ;;
 eap-short)
@@ -367,6 +368,23 @@ eap-keyid-static|eap-keyid-missing|eap-keyid-repeated|eap-query-*)
 		eap-query-local) test_personal_id=yes ;;
 		eap-query-*) test_personal_id=yes; remote_eap="eap_id = %any" ;;
 		esac
+	fi ;;
+eap-cisco-static)
+	group='{201}:*$AnyConnectClient$*'
+	if [ "$3" = client ]; then
+		local_id=$group
+		eap_identity="eap_id = client.example"
+		cisco_settings="cisco_client = yes
+      cisco_delete_reason = yes
+      cisco_copyright = yes
+      cisco_anyconnect_eap = yes
+      cisco_gre_mode = yes
+      cisco_nge_level = yes
+      cisco_fragmentation = yes
+      app_version = AnyConnect Linux_64 4.6.03049"
+	else
+		remote_id=$group
+		test_group=yes
 	fi ;;
 eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
 	if [ "$3" = client ]; then
@@ -472,6 +490,7 @@ charon {
       $proof_setting
       $login_setting
       $completion_setting
+      $cisco_settings
       test_delay = $delay
       test_group = $test_group
       test_personal_id = $test_personal_id
@@ -748,6 +767,11 @@ if [ "$static" = 1 ]; then
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
 	eap-keyid-static)
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
+	eap-cisco-static)
+		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log
+		docker exec "$server" grep -F 'received Cisco AnyConnect EAP vendor ID' /tmp/ike.log
+		docker exec "$server" grep -F 'CPRQ((28728))' /tmp/ike.log
+		docker exec "$server" grep -F 'CPRQ(ADDR VER)' /tmp/ike.log ;;
 	eap-personal-static)
 		docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
 		docker exec "$server" sh -ec 'if grep -Fq "received EAP identity" /tmp/ike.log; then exit 1; fi'
@@ -927,6 +951,7 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-query-missing
 	scenario eap-query-host
 	scenario eap-keyid-static
+	scenario eap-cisco-static
 	scenario eap-keyid-missing
 	scenario eap-keyid-repeated
 	scenario eap-id-static
