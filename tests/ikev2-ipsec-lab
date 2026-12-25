@@ -252,7 +252,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 umask 077
 mkdir /etc/openconnect
 host=server.example
-if [ "$1" = eap-host ]; then host=other.example; fi
+case "$1" in eap-host|eap-query-host) host=other.example ;; esac
 options=
 entry_options=
 case "$1" in
@@ -347,16 +347,26 @@ eap-main-static) test_main=yes ;;
 eap-login-group-mismatch) test_main=yes; tunnel_group=AnotherGroup ;;
 esac
 test_group=no
+remote_eap=
+test_personal_id=no
 case "$5" in
-eap-keyid-static|eap-keyid-missing|eap-keyid-repeated)
+eap-personal-static) test_personal_id=yes ;;
+eap-keyid-static|eap-keyid-missing|eap-keyid-repeated|eap-query-*)
 	group='keyid:*$AnyConnectClient$*'
 	if [ "$3" = client ]; then
 		local_id=$group
 		if [ "$5" = eap-keyid-repeated ]; then eap_identity="eap_id = $group"; fi
-		if [ "$5" = eap-keyid-static ]; then eap_identity="eap_id = client.example"; fi
+		case "$5" in
+		eap-keyid-static|eap-query-static|eap-query-local|eap-query-host)
+			eap_identity="eap_id = client.example" ;;
+		esac
 	else
 		remote_id=$group
 		test_group=yes
+		case "$5" in
+		eap-query-local) test_personal_id=yes ;;
+		eap-query-*) test_personal_id=yes; remote_eap="eap_id = %any" ;;
+		esac
 	fi ;;
 eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
 	if [ "$3" = client ]; then
@@ -364,6 +374,10 @@ eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
 		eap_identity="eap_id = client.example"
 	else
 		remote_id=group.example
+		if [ "$5" = eap-gateway-tcp-static ]; then
+			test_personal_id=yes
+			remote_eap="eap_id = %any"
+		fi
 	fi
 	if [ "$5" = eap-login-group-key ]; then secret_id=group.example; fi ;;
 eap-id-unmatched)
@@ -460,6 +474,7 @@ charon {
       $completion_setting
       test_delay = $delay
       test_group = $test_group
+      test_personal_id = $test_personal_id
       test_main = $test_main
       send_app_info = $send_app_info
       tunnel_group = $tunnel_group
@@ -490,6 +505,7 @@ connections {
     remote {
       auth = $remote_auth
       id = $remote_id
+      $remote_eap
       $peer_cert
     }
     children {
@@ -599,12 +615,21 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
 		docker exec "$node" sh -ec 'if grep -Eiq "fixture(&|26)|66697874757265|<password>" /tmp/ike.log; then exit 1; fi'
-		docker exec "$node" grep -E 'OC plugin|OpenConnect|authentication of|signal|failed' /tmp/ike.log
+		docker exec "$node" grep -E 'OC plugin|OpenConnect|authentication of|signal|failed|EAP/FAIL|Test peer refused' /tmp/ike.log
 		empty_sad "$node"
 		result=$(sas "$node")
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
 	case "$mode" in
+	eap-query-local|eap-query-missing|eap-query-host)
+		if [ "$mode" = eap-query-local ]; then
+			docker exec "$server" grep -F 'Test peer refused group ID as user identity' /tmp/ike.log
+		else
+			docker exec "$client" grep -F 'OpenConnect refused EAP identity disclosure' /tmp/ike.log
+		fi
+		docker exec "$server" sh -ec 'if grep -Eq "received EAP identity|verified separate user identity|verified OpenConnect init|login fixture" /tmp/ike.log; then exit 1; fi'
+		echo "PASS $mode no personal identity or login"
+		exit 0 ;;
 	eap-keyid-missing|eap-keyid-repeated)
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log
 		docker exec "$client" grep -F 'OpenConnect requires a separate EAP identity' /tmp/ike.log
@@ -717,9 +742,21 @@ if [ "$static" = 1 ]; then
 		docker exec "$server" grep -F 'Test peer verified OpenConnect application information with IPv4 request' /tmp/ike.log ;;
 	eap-vip-static|eap-redirect-vip-static)
 		docker exec "$server" grep -F 'Test peer verified IPv4 request without application information' /tmp/ike.log ;;
+	eap-query-static)
+		docker exec "$server" grep -F "received EAP identity 'client.example'" /tmp/ike.log
+		docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
+		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
 	eap-keyid-static)
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
+	eap-personal-static)
+		docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -Fq "received EAP identity" /tmp/ike.log; then exit 1; fi'
+		sas "$server" | grep -F "remote 'client.example' @" ;;
 	eap-id-static|eap-gateway-tcp-static)
+		if [ "$mode" = eap-gateway-tcp-static ]; then
+			docker exec "$server" grep -F "received EAP identity 'client.example'" /tmp/ike.log
+			docker exec "$server" grep -F 'Test peer verified separate user identity' /tmp/ike.log
+		fi
 		sas "$server" | grep -F "remote 'group.example' @" ;;
 	esac
 	for stage in 'OpenConnect init' 'certificate proof' 'login fixture' 'static completion ACK'; do
@@ -884,6 +921,11 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-filter
 	scenario eap-main-static
 	scenario eap-login-group-mismatch
+	scenario eap-personal-static
+	scenario eap-query-static
+	scenario eap-query-local
+	scenario eap-query-missing
+	scenario eap-query-host
 	scenario eap-keyid-static
 	scenario eap-keyid-missing
 	scenario eap-keyid-repeated

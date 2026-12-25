@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Experimental strongSwan adapter. Isolated lab credentials only. */
 #include <daemon.h>
+#include <plugins/eap_identity/eap_identity.h>
 #include <encoding/payloads/cp_payload.h>
 #include <encoding/payloads/configuration_attribute.h>
 #include <sa/eap/eap_method.h>
@@ -494,6 +495,34 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	return m->server != NULL;
 }
 
+/* Use strongSwan's standard EAP-Identity method only for an explicit
+ * local identity on a verified connection. The generic charon default
+ * would otherwise send IDi even when it represents a shared group. */
+static eap_method_t *identity_peer(identification_t *server, identification_t *peer)
+{
+	ike_sa_t *sa = charon->bus->get_sa(charon->bus);
+	struct method check = { 0 };
+	eap_identity_t *method = NULL;
+	auth_cfg_t *cfg;
+	identification_t *id;
+
+	if (!server || !peer || !our_method(sa))
+		return NULL;
+	cfg = sa->get_auth_cfg(sa, TRUE);
+	id = cfg ? cfg->get(cfg, AUTH_RULE_EAP_IDENTITY) : NULL;
+	if (id && id->equals(id, peer) && peer->get_encoding(peer).len <= 253 &&
+	    network_policy(sa) && bind_profile(&check, sa) &&
+	    check.server->equals(check.server, server) &&
+	    check.credential_id->equals(check.credential_id, peer))
+		method = eap_identity_create_peer(server, peer);
+	DESTROY_IF(check.credential_id);
+	DESTROY_IF(check.server);
+	ikev2_filter_clear(&check.filter);
+	if (!method)
+		DBG1(DBG_IKE, "OpenConnect refused EAP identity disclosure");
+	return method ? &method->eap_method : NULL;
+}
+
 static certificate_t *select_leaf(identification_t *client, const struct ikev2_cert_filter *filter)
 {
 	certificate_t *cert, *leaf = NULL;
@@ -759,6 +788,16 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 
 static eap_method_t *new_method(identification_t *server, identification_t *peer)
 {
+#ifdef OC_TEST_RESPONDER
+	if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_personal_id",
+				    FALSE, lib->ns)) {
+		if (!peer || !chunk_equals(peer->get_encoding(peer), chunk_from_str("client.example"))) {
+			DBG1(DBG_IKE, "Test peer refused group ID as user identity");
+			return NULL;
+		}
+		DBG1(DBG_IKE, "Test peer verified separate user identity");
+	}
+#endif
 	struct method *m = calloc(1, sizeof(*m));
 
 	if (!m)
@@ -799,10 +838,14 @@ static int features(plugin_t *plugin, plugin_feature_t **out)
 		PLUGIN_CALLBACK(eap_method_register, new_method),
 #ifdef OC_TEST_RESPONDER
 		PLUGIN_PROVIDE(EAP_SERVER_VENDOR, OC_AC_METHOD, OC_AC_PEN),
+		PLUGIN_CALLBACK(eap_method_register, eap_identity_create_server),
+		PLUGIN_PROVIDE(EAP_SERVER, EAP_IDENTITY),
 		PLUGIN_CALLBACK(register_redirect, NULL),
 		PLUGIN_PROVIDE(CUSTOM, "oc-test-redirect"),
 #else
 		PLUGIN_PROVIDE(EAP_PEER_VENDOR, OC_AC_METHOD, OC_AC_PEN),
+		PLUGIN_CALLBACK(eap_method_register, identity_peer),
+		PLUGIN_PROVIDE(EAP_PEER, EAP_IDENTITY),
 #endif
 	};
 	*out = list;
