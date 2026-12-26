@@ -49,7 +49,8 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len)
 }
 
 /* libcharon supplies the four-byte generic IKE payload header. */
-#define XML_OFFSET 16
+#define EAP_HEADER_LEN 12
+#define XML_OFFSET (EAP_HEADER_LEN + 4)
 static void xml_header(uint8_t *out, uint8_t id, size_t total)
 {
 	size_t len = total - XML_OFFSET;
@@ -196,7 +197,8 @@ int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 			  const uint8_t *proof, size_t proof_len,
 			  uint8_t *out, size_t capacity)
 {
-	uint8_t prefix[2048];
+	uint8_t init[2048];
+	uint8_t *p;
 	size_t total;
 	int len;
 
@@ -205,18 +207,23 @@ int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 		return -EINVAL;
 	if (bundle_len > UINT16_MAX || proof_len > UINT16_MAX)
 		return -ENOSPC;
-	len = init_frame(state->id, prefix, sizeof(prefix));
+	len = init_frame(state->id, init, sizeof(init));
 	if (len < 0)
 		return len;
 	total = len + 8 + bundle_len + proof_len;
 	/* Reserve space for the generic IKE payload header. */
 	if (total > UINT16_MAX - 4 || total > capacity)
 		return -ENOSPC;
-	memcpy(out, prefix, len);
+	/* В ответе на запрос сертификата поле XML идёт после PKCS#7 и подписи. */
+	memcpy(out, init, EAP_HEADER_LEN);
 	out[2] = total >> 8;
 	out[3] = total;
-	append_field(out + len, 3, bundle, bundle_len);
-	append_field(out + len + 4 + bundle_len, 1, proof, proof_len);
+	p = out + EAP_HEADER_LEN;
+	append_field(p, 3, bundle, bundle_len);
+	p += 4 + bundle_len;
+	append_field(p, 1, proof, proof_len);
+	p += 4 + proof_len;
+	memcpy(p, init + EAP_HEADER_LEN, len - EAP_HEADER_LEN);
 	return (int)total;
 }
 

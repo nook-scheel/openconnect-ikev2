@@ -412,6 +412,7 @@ eap-cisco-static)
 	else
 		remote_id=$group
 		test_group=yes
+		cisco_settings="test_cert_port = yes"
 	fi ;;
 eap-id-static|eap-gateway-tcp-static|eap-login-group-key)
 	if [ "$3" = client ]; then
@@ -811,6 +812,7 @@ if [ "$static" = 1 ]; then
 	eap-keyid-static)
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log ;;
 	eap-cisco-static)
+		docker exec "$server" grep -F 'Test peer requested certificate with csport zero' /tmp/ike.log
 		docker exec "$server" grep -F 'Test peer verified exact group ID bytes' /tmp/ike.log
 		docker exec "$server" grep -F 'received Cisco AnyConnect EAP vendor ID' /tmp/ike.log
 		docker exec "$server" grep -F 'CPRQ((28728))' /tmp/ike.log

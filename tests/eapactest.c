@@ -9,6 +9,7 @@
 #define XML(t, body) "<config-auth client='vpn' type='" t "' aggregate-auth-version='2'>" body "</config-auth>"
 #define HELLO "<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>"
 #define CERT XML("auth-request", "<client-cert-request/>")
+#define CERT_ZERO XML("auth-request", "\n<csport>0</csport>\n<client-cert-request></client-cert-request>\n")
 #define FORM XML("auth-request", "<auth id='login'><form><input type='text' name='username'/>" \
 	"<input type='password' name='password'/></form></auth>")
 #define DONE XML("complete", "<auth id='success'/><config/>")
@@ -83,6 +84,40 @@ static int login_test(struct oc_eap_ac s)
 	return 0;
 }
 
+/* Размеры из записи стенда. Содержимое сертификата и подписи синтетическое. */
+static int certificate_test(void)
+{
+	struct oc_eap_ac s = { 0 };
+	uint8_t buf[4096], bundle[1441], proof[256];
+	struct oc_eap_packet reply;
+	const uint8_t *p;
+	size_t n, xml_len;
+	int len;
+
+	n = packet(buf, 1, HELLO);
+	CHECK(!oc_eap_ac_request(&s, buf, n));
+	n = packet(buf, 2, CERT_ZERO);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_CERTIFICATE);
+	memset(bundle, 0x55, sizeof(bundle));
+	memset(proof, 0xaa, sizeof(proof));
+	len = oc_eap_ac_certificate(&s, bundle, sizeof(bundle), proof, sizeof(proof),
+				    buf, sizeof(buf));
+	CHECK(len > 0 && !oc_eap_read(&reply, buf, len));
+	CHECK(reply.code == OC_EAP_RESPONSE && reply.id == 2 && reply.type == 254);
+	CHECK(reply.vendor == 9 && reply.method == 0x44425250);
+	CHECK(reply.len > sizeof(bundle) + sizeof(proof) + 12);
+	p = reply.data;
+	CHECK(!memcmp(p, "\x00\x03\x05\xa1", 4) && !memcmp(p + 4, bundle, sizeof(bundle)));
+	p += 4 + sizeof(bundle);
+	CHECK(!memcmp(p, "\x00\x01\x01\x00", 4) && !memcmp(p + 4, proof, sizeof(proof)));
+	p += 4 + sizeof(proof);
+	xml_len = p[2] * 256U + p[3];
+	CHECK(!p[0] && !p[1] && xml_len == reply.len - sizeof(bundle) - sizeof(proof) - 12);
+	CHECK(xml_len >= 5 && !memcmp(p + 4, "<?xml", 5));
+	CHECK(!memchr(p + 4, 0, xml_len));
+	return 0;
+}
+
 int main(void)
 {
 	struct oc_eap_ac s = { 0 }, stale;
@@ -127,7 +162,8 @@ int main(void)
 	CHECK(oc_eap_ac_certificate(&s, failure, 2, fields + 10, 1, buf, n - 1) == -ENOSPC);
 	CHECK(oc_eap_ac_certificate(&s, failure, 2, fields + 10, 1, buf, n) == (int)n);
 	CHECK(!oc_eap_read(&reply, buf, n) && reply.id == 0 && reply.code == OC_EAP_RESPONSE);
-	CHECK(!memcmp(buf + len, fields, sizeof(fields)));
+	CHECK(!memcmp(reply.data, fields, sizeof(fields)));
+	CHECK(!certificate_test());
 	n = packet(buf, 7, FORM);
 	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_PASSWORD);
 	CHECK(s.agg.username_requested);

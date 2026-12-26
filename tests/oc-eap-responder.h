@@ -37,8 +37,7 @@ static status_t initiate(eap_method_t *method, eap_payload_t **out)
 		"<config-auth client='vpn' type='hello' aggregate-auth-version='2'/>");
 }
 
-/* The init document is client-specific; accept any well-formed one with
- * the expected root and type, then locate the proof fields by length. */
+/* Последнее поле ответа должно содержать документ init. */
 static bool valid_init(const uint8_t *data, size_t len)
 {
 	xmlDoc *doc;
@@ -76,13 +75,10 @@ static bool verify_response(struct method *m, struct oc_eap_packet *reply)
 	FILE *file;
 	bool ok = FALSE;
 
-	if (!m->signed_octets.len || reply->len < 4)
+	if (!m->signed_octets.len)
 		return FALSE;
-	n = reply->data[2] * 256U + reply->data[3];
-	if (!n || n > reply->len - 4 || !valid_init(reply->data + 4, n))
-		return FALSE;
-	p = reply->data + 4 + n;
-	left = reply->len - 4 - n;
+	p = reply->data;
+	left = reply->len;
 	if (left < 4 || p[0] || p[1] != 3)
 		return FALSE;
 	n = p[2] * 256U + p[3];
@@ -101,7 +97,15 @@ static bool verify_response(struct method *m, struct oc_eap_packet *reply)
 	fclose(file);
 	p += 4 + n;
 	left -= 4 + n;
-	if (!ok || left <= 4 || p[0] || p[1] != 1 || p[2] * 256U + p[3] != left - 4)
+	if (!ok || left <= 4 || p[0] || p[1] != 1)
+		return FALSE;
+	n = p[2] * 256U + p[3];
+	if (!n || n > left - 4)
+		return FALSE;
+	const uint8_t *xml = p + 4 + n;
+	left -= 4 + n;
+	if (left <= 4 || xml[0] || xml[1] || xml[2] * 256U + xml[3] != left - 4 ||
+	    !valid_init(xml + 4, left - 4))
 		return FALSE;
 	cert = lib->creds->create(lib->creds, CRED_CERTIFICATE, CERT_X509,
 				  BUILD_FROM_FILE, "/tmp/expected.pem", BUILD_END);
@@ -112,7 +116,7 @@ static bool verify_response(struct method *m, struct oc_eap_packet *reply)
 	if (!pub)
 		return FALSE;
 	ok = pub->verify(pub, SIGN_RSA_EMSA_PKCS1_SHA2_256, NULL, m->signed_octets,
-			 chunk_create((uint8_t *)p + 4, left - 4));
+			 chunk_create((uint8_t *)p + 4, n));
 	pub->destroy(pub);
 	chunk_clear(&m->signed_octets);
 	return ok;
@@ -133,7 +137,9 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		return FAILED;
 	/* Learn the real client's wire format instead of checking fixtures. */
 	if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_learn", FALSE, lib->ns)) {
-		DBG1(DBG_IKE, "Test peer learning EAP response: %B", &data);
+		/* В ответе могут быть учётные данные. В журнал пишем только метаданные. */
+		DBG1(DBG_IKE, "Test peer learning EAP response: id %u, %zu bytes",
+		     (unsigned)reply.id, data.len);
 		switch (reply.id) {
 		case 41:
 			set_id(method, 42);
@@ -260,6 +266,12 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		return FAILED;
 	DBG1(DBG_IKE, "Test peer verified OpenConnect init");
 	set_id(method, 42);
+	if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_cert_port", FALSE, lib->ns)) {
+		DBG1(DBG_IKE, "Test peer requested certificate with csport zero");
+		return send_fixture(method, out,
+			"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
+			"<csport>0</csport><client-cert-request/></config-auth>");
+	}
 	return send_fixture(method, out,
 		"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
 		"<client-cert-request/></config-auth>");
