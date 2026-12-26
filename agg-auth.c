@@ -67,7 +67,7 @@ static int password_form(xmlNode *auth, int *username)
 	int password = 0;
 
 	for (n = auth->children; n; n = n->next) {
-		if (n->type != XML_ELEMENT_NODE || tag(n, "message") || tag(n, "banner"))
+		if (n->type != XML_ELEMENT_NODE || tag(n, "title") || tag(n, "message") || tag(n, "banner"))
 			continue;
 		if (tag(n, "error"))
 			return -EACCES;
@@ -157,6 +157,38 @@ static int main_form(xmlNode *root, struct oc_agg_exchange *next)
 	return 0;
 }
 
+/* Форма пароля после проверки сертификата: aggregate-auth-version=2,
+ * opaque от шлюза с auth-method, csport 0 и форма main. Эхом вернём только
+ * проверенные значения группы, хеша и способа входа. */
+static int v2_main_form(xmlNode *opaque, xmlNode *auth, struct oc_agg_exchange *next)
+{
+	char method[32] = { 0 };
+	xmlNode *n;
+
+	for (n = opaque->children; n; n = n->next) {
+		if (xmlIsBlankNode(n))
+			continue;
+		if (tag(n, "tunnel-group") && !next->group[0] &&
+		    !field(n, next->group, sizeof(next->group),
+			   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+			continue;
+		if (tag(n, "config-hash") && !next->config_hash[0] &&
+		    !field(n, next->config_hash, sizeof(next->config_hash), "0123456789"))
+			continue;
+		if (tag(n, "auth-method") && !method[0] &&
+		    !field(n, method, sizeof(method), "-0123456789abcdefghijklmnopqrstuvwxyz") &&
+		    !strcmp(method, "single-sign-on-v2"))
+			continue;
+		return -EINVAL;
+	}
+	if (!next->group[0] || !next->config_hash[0] || !method[0] ||
+	    password_form(auth, &next->username_requested))
+		return -EINVAL;
+	next->v2_main = 1;
+	next->event = OC_AGG_PASSWORD;
+	return 0;
+}
+
 /* The static lab profile does not process any extensions or pushed
  * configuration. Never acknowledge such a document as an empty result. */
 static int bare_completion(xmlNode *root, xmlNode *auth)
@@ -184,6 +216,7 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 	xmlNode *root = xmlDocGetRootElement(msg->doc);
 	xmlNode *n, *auth = NULL;
 	int cert = 0, marker = 0, opaque = 0, cert_port = 0;
+	xmlNode *opaque_node = NULL;
 	char port[2];
 	int token = 0, session = 0, capabilities = 0, config = 0;
 	int complete = attr(root, "type", "complete");
@@ -209,12 +242,17 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 			return -EACCES;
 		if (tag(n, "opaque") && !opaque && (complete || (!n->properties && !n->children)))
 			opaque = 1;
+		else if (tag(n, "opaque") && !opaque && !opaque_node && !complete &&
+			 previous == OC_AGG_CERTIFICATE && attr(n, "is-for", "sg") &&
+			 n->properties && !n->properties->next)
+			opaque_node = n;
 		else if (tag(n, "auth") && !auth)
 			auth = n;
 		else if (tag(n, "client-cert-request") && !cert && !xmlFirstElementChild(n))
 			cert = 1;
 		/* В запросе сертификата после hello ноль не задаёт адрес подключения. */
-		else if (previous == OC_AGG_HELLO && !complete && !cert_port &&
+		else if ((previous == OC_AGG_HELLO || previous == OC_AGG_CERTIFICATE) &&
+			 !complete && !cert_port &&
 			 tag(n, "csport") && !field(n, port, sizeof(port), "0"))
 			cert_port = 1;
 		else if (complete && tag(n, "session-id") && !session)
@@ -249,7 +287,10 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 		next->event = OC_AGG_CERTIFICATE;
 		return 0;
 	}
-	if (previous == OC_AGG_CERTIFICATE && auth && !cert && attr(auth, "id", "login")) {
+	if (previous == OC_AGG_CERTIFICATE && opaque_node && cert_port && auth &&
+	    !cert && !marker && attr(auth, "id", "main"))
+		return v2_main_form(opaque_node, auth, next);
+	if (previous == OC_AGG_CERTIFICATE && auth && !cert && !opaque_node && !cert_port && attr(auth, "id", "login")) {
 		next->event = OC_AGG_PASSWORD;
 		return password_form(auth, &next->username_requested);
 	}

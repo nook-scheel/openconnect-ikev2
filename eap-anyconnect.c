@@ -130,30 +130,46 @@ static void client_identity(char *computer, size_t computer_cap,
 		snprintf(mac, mac_cap, "00-00-00-00-00-00");
 }
 
-static int init_frame(uint8_t id, uint8_t *out, size_t capacity)
+static int device_fields(char *out, size_t capacity)
 {
 	char computer[64] = "unknown", devtype[64] = "unknown";
 	char platform[512] = "unknown", mac[18] = "00-00-00-00-00-00";
-	int xml_len;
+	int len;
 
 	client_identity(computer, sizeof(computer), devtype, sizeof(devtype),
 			platform, sizeof(platform), mac, sizeof(mac));
-	if (capacity <= XML_OFFSET)
-		return -ENOSPC;
-	xml_len = snprintf((char *)out + XML_OFFSET, capacity - XML_OFFSET,
-		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
-		"<version who=\"vpn\">OpenConnect</version>"
+	/* Единственный идентификатор, как у контейнерного клиента без него. */
+	len = snprintf(out, capacity,
 		"<device-id computer-name=\"%s\" device-type=\"%s\" "
 		"platform-version=\"%s\" unique-id=\"%s\">linux-64</device-id>"
 		"<mac-address-list><mac-address public-interface=\"true\">%s</mac-address>"
-		"</mac-address-list><capabilities><auth-method>multiple-cert</auth-method>"
-		"<auth-method>single-sign-on</auth-method>"
-		"<auth-method>single-sign-on-v2</auth-method></capabilities></config-auth>",
+		"</mac-address-list>",
 		computer, devtype, platform,
-		/* the lab container client derived no persistent identifier either */
 		"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
 		mac);
+	if (len < 0 || (size_t)len >= capacity)
+		return -ENOSPC;
+	return len;
+}
+
+static int init_frame(uint8_t id, uint8_t *out, size_t capacity)
+{
+	char dev[1024];
+	const char *head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<config-auth client=\"vpn\" type=\"init\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version>";
+	const char *caps = "<capabilities><auth-method>multiple-cert</auth-method>"
+		"<auth-method>single-sign-on</auth-method>"
+		"<auth-method>single-sign-on-v2</auth-method></capabilities></config-auth>";
+	int dl, xml_len;
+
+	if (capacity <= XML_OFFSET)
+		return -ENOSPC;
+	dl = device_fields(dev, sizeof(dev));
+	if (dl < 0)
+		return dl;
+	xml_len = snprintf((char *)out + XML_OFFSET, capacity - XML_OFFSET,
+		"%s%s%s", head, dev, caps);
 	if (xml_len <= 0 || (size_t)xml_len >= capacity - XML_OFFSET)
 		return -ENOSPC;
 	xml_header(out, id, XML_OFFSET + xml_len);
@@ -180,6 +196,34 @@ int oc_eap_ac_ack(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
 		return -ENOSPC;
 	xml_header(out, state->id, total);
 	memcpy(out + XML_OFFSET, xml, sizeof(xml) - 1);
+	return (int)total;
+}
+
+/* Подтверждение сеанса с сетевой конфигурацией: структура как у AnyConnect 4.6. */
+int oc_eap_ac_session_ack(const struct oc_eap_ac *state, uint8_t *out, size_t capacity)
+{
+	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<config-auth client=\"vpn\" type=\"ack\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">4.6.03049</version>";
+	static const char tail[] = "</config-auth>";
+	char dev[1024];
+	size_t total;
+	int dl;
+
+	if (!state || !out || (state->agg.event != OC_AGG_CONFIG_REQUIRED &&
+			       state->agg.event != OC_AGG_COMPLETE))
+		return -EINVAL;
+	dl = device_fields(dev, sizeof(dev));
+	if (dl < 0)
+		return dl;
+	total = XML_OFFSET + sizeof(head) - 1 + dl + sizeof(tail) - 1;
+	if (total > UINT16_MAX - 4 || total > capacity)
+		return -ENOSPC;
+	xml_header(out, state->id, total);
+	uint8_t *d = out + XML_OFFSET;
+	memcpy(d, head, sizeof(head) - 1); d += sizeof(head) - 1;
+	memcpy(d, dev, dl); d += dl;
+	memcpy(d, tail, sizeof(tail) - 1);
 	return (int)total;
 }
 
@@ -278,6 +322,53 @@ int oc_eap_ac_login(const struct oc_eap_ac *state,
 
 	if (!state || state->agg.event != OC_AGG_PASSWORD || !out)
 		return -EINVAL;
+	if (state->agg.v2_main) {
+		static const char s0[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
+			"<version who=\"vpn\">4.6.03049</version>";
+		static const char s2[] = "<session-token></session-token><session-id></session-id>"
+			"<opaque is-for=\"sg\"><tunnel-group>";
+		static const char s3[] = "</tunnel-group><auth-method>single-sign-on-v2</auth-method><config-hash>";
+		static const char s4[] = "</config-hash></opaque><auth><password>";
+		static const char s5[] = "</password><username>";
+		static const char s6[] = "</username></auth></config-auth>";
+		const char *a = state->agg.group, *b = state->agg.config_hash;
+		char dev[1024];
+		uint8_t *d;
+		int dl;
+		size_t size;
+
+		if (!user || !user_len || !password || !password_len ||
+		    !a[0] || strspn(a, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != strlen(a) ||
+		    !b[0] || strspn(b, "0123456789") != strlen(b))
+			return -EINVAL;
+		dl = device_fields(dev, sizeof(dev));
+		if (dl < 0)
+			return dl;
+		u = escaped_text(user, user_len, NULL);
+		p = escaped_text(password, password_len, NULL);
+		if (u < 0 || p < 0)
+			return -EINVAL;
+		size = XML_OFFSET + sizeof(s0) - 1 + dl + sizeof(s2) - 1 + strlen(a) +
+			sizeof(s3) - 1 + strlen(b) + sizeof(s4) - 1 + p +
+			sizeof(s5) - 1 + u + sizeof(s6) - 1;
+		if (size > UINT16_MAX - 4 || size > capacity)
+			return -ENOSPC;
+		xml_header(out, state->id, size);
+		d = out + XML_OFFSET;
+		memcpy(d, s0, sizeof(s0) - 1); d += sizeof(s0) - 1;
+		memcpy(d, dev, dl); d += dl;
+		memcpy(d, s2, sizeof(s2) - 1); d += sizeof(s2) - 1;
+		memcpy(d, a, strlen(a)); d += strlen(a);
+		memcpy(d, s3, sizeof(s3) - 1); d += sizeof(s3) - 1;
+		memcpy(d, b, strlen(b)); d += strlen(b);
+		memcpy(d, s4, sizeof(s4) - 1); d += sizeof(s4) - 1;
+		escaped_text(password, password_len, d); d += p;
+		memcpy(d, s5, sizeof(s5) - 1); d += sizeof(s5) - 1;
+		escaped_text(user, user_len, d); d += u;
+		memcpy(d, s6, sizeof(s6) - 1);
+		return (int)size;
+	}
 	if (state->agg.group[0] || state->agg.config_hash[0]) {
 		const struct oc_agg_exchange *a = &state->agg;
 		int n;

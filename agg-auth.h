@@ -36,6 +36,8 @@ struct oc_agg_exchange {
 	enum oc_agg_event event;
 	int username_requested;
 	char group[65], config_hash[33];
+	/* Версия 2: форма main с opaque, csport 0 и без поля имени в форме. */
+	int v2_main;
 	/* Only a bare completion, without session data or pushed policy. */
 	int bare_completion;
 };

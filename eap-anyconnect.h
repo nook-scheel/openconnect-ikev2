@@ -21,6 +21,7 @@ int oc_eap_ac_request(struct oc_eap_ac *state, const uint8_t *data, size_t len);
 int oc_eap_ac_init(const struct oc_eap_ac *state, uint8_t *out, size_t capacity);
 /* Only for explicitly configured static peers with no pushed state. */
 int oc_eap_ac_ack(const struct oc_eap_ac *state, uint8_t *out, size_t capacity);
+int oc_eap_ac_session_ack(const struct oc_eap_ac *state, uint8_t *out, size_t capacity);
 /* Certificate response for the experimental IKE proof exchange. */
 int oc_eap_ac_certificate(const struct oc_eap_ac *state,
 			  const uint8_t *bundle, size_t bundle_len,

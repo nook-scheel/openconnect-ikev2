@@ -14,12 +14,12 @@
 	"<input type='password' name='password'/></form></auth>")
 #define DONE XML("complete", "<auth id='success'/><config/>")
 
-static size_t packet(uint8_t buf[512], uint8_t id, const char *xml)
+static size_t packet(uint8_t buf[1024], uint8_t id, const char *xml)
 {
 	const uint8_t header[16] = { 1, id, 0, 0, 254, 0, 0, 9, 0x44, 0x42, 0x52, 0x50 };
 	size_t len = strlen(xml);
 
-	if (len > 512 - sizeof(header))
+	if (len > 1024 - sizeof(header) - 4)
 		return 0;
 	memcpy(buf, header, sizeof(header));
 	memcpy(buf + sizeof(header), xml, len);
@@ -34,7 +34,7 @@ static size_t packet(uint8_t buf[512], uint8_t id, const char *xml)
 static int rejected(const uint8_t *buf, size_t len)
 {
 	struct oc_eap_ac s = { 0 };
-	uint8_t retry[512];
+	uint8_t retry[1024];
 	size_t n = packet(retry, 1, HELLO);
 	CHECK(oc_eap_ac_request(&s, buf, len) < 0);
 	CHECK(s.agg.event == OC_AGG_STOP && !s.agg.username_requested);
@@ -53,7 +53,7 @@ static int login_test(struct oc_eap_ac s)
 		{0}, {1}, {0xc0, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80},
 		{0xf0, 0x90, 0x80, 'a'}, {0xef, 0xbf, 0xbe, 'b'}, {'a', 0, 'b', 'c'}
 	};
-	uint8_t buf[512], untouched[512];
+	uint8_t buf[1024], untouched[1024];
 	struct oc_eap_packet reply;
 	size_t u = sizeof(user) - 1, p = sizeof(pass) - 1;
 	int n;
@@ -118,6 +118,60 @@ static int certificate_test(void)
 	return 0;
 }
 
+static const char ASA_PW_FORM[] =
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	"<config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\">\n"
+	"<opaque is-for=\"sg\">\n<tunnel-group>example-group</tunnel-group>\n"
+	"<auth-method>single-sign-on-v2</auth-method>\n<config-hash>1700000000000</config-hash>\n"
+	"</opaque>\n<csport>0</csport>\n<auth id=\"main\">\n<title>Login</title>\n"
+	"<message>Please enter your username and password.</message>\n<banner></banner>\n"
+	"<form>\n<input type=\"password\" name=\"password\" label=\"Password:\"></input>\n"
+	"</form>\n</auth>\n</config-auth>\n";
+
+static int v2_main_test(void)
+{
+	struct oc_eap_ac s = { 0 }, bad = { 0 };
+	const char *expected =
+		"<config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">"
+		"<version who=\"vpn\">OpenConnect</version><session-token></session-token>"
+		"<session-id></session-id><opaque is-for=\"sg\"><tunnel-group>example-group</tunnel-group>"
+		"<auth-method>single-sign-on-v2</auth-method><config-hash>1700000000000</config-hash></opaque>"
+		"<auth><password>pa&amp;&lt;ss</password><username>testuser</username></auth></config-auth>";
+	uint8_t buf[1024];
+	struct oc_eap_packet reply;
+	const char *xml;
+	size_t n;
+
+	n = packet(buf, 1, HELLO);
+	CHECK(!oc_eap_ac_request(&s, buf, n));
+	n = packet(buf, 2, CERT_ZERO);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_CERTIFICATE);
+	n = packet(buf, 3, ASA_PW_FORM);
+	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_PASSWORD &&
+	      s.agg.v2_main && !s.agg.username_requested && s.agg.group[0]);
+	n = oc_eap_ac_login(&s, (const uint8_t *)"testuser", strlen("testuser"),
+			    (const uint8_t *)"pa&<ss", 6, buf, sizeof(buf));
+	CHECK(n > 0 && !oc_eap_read(&reply, buf, n));
+	xml = (const char *)reply.data + 4;
+	const char *tail = strstr(xml, "<session-token>");
+	const char *want_tail = strstr(expected, "<session-token>");
+	CHECK(tail && want_tail && strlen(tail) == strlen(want_tail) &&
+	      !memcmp(tail, want_tail, strlen(want_tail)));
+	CHECK(strstr(xml, "<device-id ") && strstr(xml, "</mac-address-list>") &&
+	      strstr(xml, "<version who=\"vpn\">4.6.03049</version>"));
+	CHECK(oc_eap_ac_login(&s, NULL, 0, (const uint8_t *)"p", 1, buf, sizeof(buf)) == -EINVAL);
+	n = packet(buf, 1, HELLO);
+	CHECK(!oc_eap_ac_request(&bad, buf, n));
+	n = packet(buf, 2, CERT_ZERO);
+	CHECK(!oc_eap_ac_request(&bad, buf, n));
+	n = packet(buf, 3, XML("auth-request",
+		"<opaque is-for='sg'><tunnel-group>example-group</tunnel-group>"
+		"<auth-method>other</auth-method><config-hash>123</config-hash></opaque>"
+		"<csport>0</csport><auth id='main'><form><input type='password' name='password'/></form></auth>"));
+	CHECK(oc_eap_ac_request(&bad, buf, n) < 0 && bad.agg.event == OC_AGG_STOP);
+	return 0;
+}
+
 int main(void)
 {
 	struct oc_eap_ac s = { 0 }, stale;
@@ -164,6 +218,7 @@ int main(void)
 	CHECK(!oc_eap_read(&reply, buf, n) && reply.id == 0 && reply.code == OC_EAP_RESPONSE);
 	CHECK(!memcmp(reply.data, fields, sizeof(fields)));
 	CHECK(!certificate_test());
+	CHECK(!v2_main_test());
 	n = packet(buf, 7, FORM);
 	CHECK(!oc_eap_ac_request(&s, buf, n) && s.agg.event == OC_AGG_PASSWORD);
 	CHECK(s.agg.username_requested);
