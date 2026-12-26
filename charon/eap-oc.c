@@ -741,7 +741,7 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 			return FAILED;
 		}
 	}
-	if (m->exchange.agg.username_requested) {
+	if (m->exchange.agg.username_requested || m->exchange.agg.v2_main) {
 		char *name = lib->settings->get_str(lib->settings,
 					"%s.plugins.eap-oc.username", NULL, lib->ns);
 		if (!name || !*name)
@@ -803,11 +803,22 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		return FAILED;
 	}
 	m->id = m->exchange.id;
-	if (m->exchange.agg.event == OC_AGG_COMPLETE) {
-		if (m->profile_auth) {
-			DBG1(DBG_IKE, "OpenConnect profile authentication stopped at XML completion");
+	if (m->profile_auth &&
+	    (m->exchange.agg.event == OC_AGG_COMPLETE ||
+	     m->exchange.agg.event == OC_AGG_CONFIG_REQUIRED)) {
+		/* Манифесты из XML-конфигурации не устанавливаем: подтверждаем сеанс,
+		 * а сетевые параметры и маршруты приходят штатно через IKEv2 CP. */
+		if (!m->login_sent || !authenticated_server(sa, m->server) ||
+		    (len = oc_eap_ac_session_ack(&m->exchange, payload, sizeof(payload))) < 0) {
+			DBG1(DBG_IKE, "OpenConnect refused profile session completion");
 			return FAILED;
 		}
+		*out = eap_payload_create_data(chunk_create(payload, len));
+		m->completion_ready = *out != NULL;
+		DBG1(DBG_IKE, "OpenConnect sending profile session ACK");
+		return *out ? NEED_MORE : FAILED;
+	}
+	if (m->exchange.agg.event == OC_AGG_COMPLETE) {
 		/* Restrict this experimental completion profile to the test domain.
 		 * No negotiation or fallback from a key-generating method. The DN
 		 * form names only the lab gateway from the eap-dn-static scenario. */

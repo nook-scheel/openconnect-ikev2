@@ -5,7 +5,7 @@
 static status_t send_fixture(eap_method_t *method, eap_payload_t **out,
 			     const char *xml)
 {
-	uint8_t message[512] = { 1, get_id(method), 0, 0, 254, 0, 0, 9,
+	uint8_t message[2048] = { 1, get_id(method), 0, 0, 254, 0, 0, 9,
 				 0x44, 0x42, 0x52, 0x50 };
 	size_t len = strlen(xml);
 
@@ -140,6 +140,38 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		/* В ответе могут быть учётные данные. В журнал пишем только метаданные. */
 		DBG1(DBG_IKE, "Test peer learning EAP response: id %u, %zu bytes",
 		     (unsigned)reply.id, data.len);
+		/* Replay of the real ASA exchange order from probe 9. Credentials on
+		 * the lab gateway are synthetic; log the XML auth-reply body. */
+		if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_asa_seq", FALSE, lib->ns)) {
+			if (reply.id == 41) {
+				set_id(method, 42);
+				return send_fixture(method, out,
+					"<config-auth client='vpn' type='auth-request' aggregate-auth-version='2'>"
+					"<csport>0</csport><client-cert-request/></config-auth>");
+			}
+			if (reply.id == 42) {
+				set_id(method, 43);
+				return send_fixture(method, out,
+					"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+					"<config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\">\n"
+					"<opaque is-for=\"sg\">\n<tunnel-group>example-group</tunnel-group>\n"
+					"<auth-method>single-sign-on-v2</auth-method>\n<config-hash>1700000000000</config-hash>\n"
+					"</opaque>\n<csport>0</csport>\n<auth id=\"main\">\n<title>Login</title>\n"
+					"<message>Please enter your username and password.</message>\n<banner></banner>\n"
+					"<form>\n<input type=\"password\" name=\"password\" label=\"Password:\"></input>\n"
+					"</form>\n</auth>\n</config-auth>\n");
+			}
+			if (reply.id == 43) {
+				DBG1(DBG_IKE, "Test peer ASA-replay auth-reply XML: %.*s",
+				     (int)(reply.len > 4 ? reply.len - 4 : 0),
+				     reply.len > 4 ? (const char *)reply.data + 4 : "");
+				set_id(method, 44);
+				return send_fixture(method, out,
+					"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
+					"<auth id='success'/></config-auth>");
+			}
+			return FAILED;
+		}
 		switch (reply.id) {
 		case 41:
 			set_id(method, 42);
@@ -160,6 +192,23 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 		default:
 			return FAILED;
 		}
+	}
+	if (reply.id == 44 &&
+	    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_session_ack", FALSE, lib->ns)) {
+		xmlChar *t;
+		if (reply.len < 5 || reply.data[0] || reply.data[1] ||
+		    reply.data[2] * 256U + reply.data[3] != reply.len - 4 ||
+		    oc_agg_read(&xml, (char *)reply.data + 4, reply.len - 4, OC_AGG_IKE))
+			return FAILED;
+		t = xmlGetProp(xmlDocGetRootElement(xml.doc), BAD_CAST "type");
+		ok = xmlStrEqual(t, BAD_CAST "ack");
+		xmlFree(t);
+		oc_agg_release(&xml);
+		if (!ok)
+			return FAILED;
+		((struct method *)method)->completion_ready = TRUE;
+		DBG1(DBG_IKE, "Test peer verified session completion ACK");
+		return SUCCESS;
 	}
 	if (reply.id == 44) {
 		static const char ack[] =
@@ -202,6 +251,13 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 			return SUCCESS;
 		}
 		set_id(method, 44);
+		if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.test_session_ack", FALSE, lib->ns)) {
+			set_id(method, 44);
+			return send_fixture(method, out,
+				"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"
+				"<session-id>32768</session-id><session-token>tok</session-token>"
+				"<auth id='success'/><config/></config-auth>");
+		}
 		if (lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static", FALSE, lib->ns))
 			return send_fixture(method, out,
 				"<config-auth client='vpn' type='complete' aggregate-auth-version='2'>"

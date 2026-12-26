@@ -337,6 +337,7 @@ eap-short)
 	if [ "$3" = client ]; then completion_setting="lab_static = yes"
 	else completion_setting="test_short = yes"; fi ;;
 eap-pushed) if [ "$3" = client ]; then completion_setting="lab_static = yes"; fi ;;
+eap-login-profile) if [ "$3" = server ]; then cisco_settings="test_session_ack = yes"; fi ;;
 esac
 proof_setting=
 login_setting=
@@ -677,7 +678,7 @@ eap-redirect-denied|eap-gateway-tcp-subset-static|eap-gateway-tcp-source-static)
 	echo "PASS $mode rejected selectors and removed IKE SA"
 	exit 0 ;;
 esac
-if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ]; then
+if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ] && [ "$mode" != eap-login-profile ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
 		docker exec "$node" sh -ec 'if grep -Eiq "fixture(&|26)|66697874757265|<password>" /tmp/ike.log; then exit 1; fi'
@@ -736,7 +737,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap|eap-redirect|eap-gateway|eap-pushed|eap-login-profile)
+	eap|eap-redirect|eap-gateway|eap-pushed)
 		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
 		docker exec "$server" grep -F 'Test peer verified login fixture' /tmp/ike.log
 		expected='OpenConnect stopped at unprocessed configuration' ;;
@@ -811,6 +812,10 @@ if ! oc negotiate oc-host oc-data; then
 	for node in "$client" "$server"; do docker exec "$node" tail -n 25 /tmp/ike.log; done
 	exit 1
 fi
+fi
+if [ "$mode" = eap-login-profile ]; then
+	docker exec "$server" grep -F 'Test peer verified session completion ACK' /tmp/ike.log
+	docker exec "$client" grep -F 'OpenConnect sending profile session ACK' /tmp/ike.log
 fi
 if [ "$mode" = eap-delay-static ]; then
 	docker exec "$server" grep -F 'Test peer delaying password challenge by 16 seconds' /tmp/ike.log
