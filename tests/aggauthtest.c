@@ -9,6 +9,8 @@
 #define WRAP(t, body) "<config-auth client='vpn' type='" t "' aggregate-auth-version='2'>" body "</config-auth>"
 #define REQUEST(body) WRAP("auth-request", body)
 #define CERT REQUEST("<client-cert-request/>")
+#define PORT_ZERO "<csport>0</csport>"
+#define PORT_CERT REQUEST(PORT_ZERO "<client-cert-request/>")
 #define USER "<input type='text' name='username'/>"
 #define PASSWORD "<input type='password' name='password'/>"
 #define FORM(fields) "<auth id='login'><form method='POST'>" fields "</form></auth>"
@@ -58,6 +60,27 @@ int main(void)
 		"<config-auth client='vpn' type='auth-request' aggregate-auth-version='3'>" FORM(PASSWORD) "</config-auth>"
 	};
 	size_t i;
+	static const char *invalid_cert[] = {
+		REQUEST(PORT_ZERO),
+		REQUEST(PORT_ZERO PORT_ZERO "<client-cert-request/>"),
+		REQUEST("<csport>443</csport><client-cert-request/>"),
+		REQUEST("<csport>00</csport><client-cert-request/>"),
+		REQUEST("<csport/><client-cert-request/>"),
+		REQUEST("<csport x='1'>0</csport><client-cert-request/>"),
+		REQUEST("<csport><v>0</v></csport><client-cert-request/>"),
+		REQUEST("<csport xmlns='urn:test'>0</csport><client-cert-request/>"),
+		REQUEST(PORT_ZERO "<client-cert-request/><unknown/>"),
+	};
+	for (i = 0; i < sizeof(invalid_cert)/sizeof(*invalid_cert); i++)
+		CHECK(!bad(invalid_cert[i], strlen(invalid_cert[i]), OC_AGG_HELLO));
+	CHECK(!bad(PORT_CERT, sizeof(PORT_CERT)-1, OC_AGG_START));
+	CHECK(!bad(PORT_CERT, sizeof(PORT_CERT)-1, OC_AGG_CERTIFICATE));
+	CHECK(!bad(REQUEST(PORT_ZERO FORM(PASSWORD)),
+		   sizeof(REQUEST(PORT_ZERO FORM(PASSWORD)))-1, OC_AGG_CERTIFICATE));
+	CHECK(!bad(WRAP("complete", PORT_ZERO "<auth id='success'/>"),
+		   sizeof(WRAP("complete", PORT_ZERO "<auth id='success'/>"))-1, OC_AGG_PASSWORD));
+	struct oc_agg_exchange challenge = { .event = OC_AGG_HELLO };
+	CHECK(!STEP(challenge, PORT_CERT) && challenge.event == OC_AGG_CERTIFICATE);
 	const char legacy[] = "<auth id='legacy'/>";
 	const char incomplete[] = REQUEST(FORM(PASSWORD));
 	CHECK(!oc_agg_read(&msg, legacy, sizeof(legacy)-1, OC_AGG_SSL));

@@ -183,7 +183,8 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 {
 	xmlNode *root = xmlDocGetRootElement(msg->doc);
 	xmlNode *n, *auth = NULL;
-	int cert = 0, marker = 0, opaque = 0;
+	int cert = 0, marker = 0, opaque = 0, cert_port = 0;
+	char port[2];
 	int token = 0, session = 0, capabilities = 0, config = 0;
 	int complete = attr(root, "type", "complete");
 
@@ -212,6 +213,10 @@ static int classify(struct oc_agg_message *msg, enum oc_agg_event previous,
 			auth = n;
 		else if (tag(n, "client-cert-request") && !cert && !xmlFirstElementChild(n))
 			cert = 1;
+		/* В запросе сертификата после hello ноль не задаёт адрес подключения. */
+		else if (previous == OC_AGG_HELLO && !complete && !cert_port &&
+			 tag(n, "csport") && !field(n, port, sizeof(port), "0"))
+			cert_port = 1;
 		else if (complete && tag(n, "session-id") && !session)
 			session = 1;
 		else if (complete && tag(n, "session-token") && !token)
