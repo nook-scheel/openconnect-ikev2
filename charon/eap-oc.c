@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Experimental strongSwan adapter. Isolated lab credentials only. */
+/* Экспериментальный адаптер strongSwan. Вход с привязкой к профилю или стенд. */
 #include <daemon.h>
 #include <plugins/eap_identity/eap_identity.h>
 #include <encoding/payloads/cp_payload.h>
@@ -21,7 +21,7 @@ struct method {
 	identification_t *server, *credential_id;
 	uint32_t sa_id;
 	timeval_t deadline;
-	bool proof_sent, login_sent;
+	bool proof_sent, login_sent, profile_auth;
 #endif
 	bool completion_ready;
 	uint8_t id;
@@ -466,7 +466,7 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	identification_t *server = sa->get_other_id(sa), *identity;
 	auth_cfg_t *local;
 	struct ikev2_profile_info info;
-	char *name, *host = NULL;
+	char *name, *host = NULL, *auth_host;
 	chunk_t fqdn;
 	bool match;
 
@@ -494,6 +494,23 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 			!strncasecmp(host, (char *)fqdn.ptr, fqdn.len);
 	} else {
 		match = cert_covers_host(sa, server, host);
+	}
+	/* Разрешение на проверку входа относится только к имени из локального
+	 * профиля. REDIRECT не меняет его. Стендовые режимы несовместимы. */
+	auth_host = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.auth_host",
+					  NULL, lib->ns);
+	if (auth_host) {
+		if (!match || !*auth_host || strcasecmp(auth_host, host) ||
+		    strcmp(lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.mode",
+						  "host", lib->ns), "host") ||
+		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_proof", FALSE, lib->ns) ||
+		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_login", FALSE, lib->ns) ||
+		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static", FALSE, lib->ns)) {
+			free(host);
+			DBG1(DBG_IKE, "OpenConnect refused profile authentication settings");
+			return FALSE;
+		}
+		m->profile_auth = TRUE;
 	}
 	free(host);
 	if (!match) {
@@ -641,8 +658,9 @@ static status_t certificate_response(struct method *m, eap_payload_t **out)
 	int len;
 	status_t result = FAILED;
 
-	if (!m->signed_octets.len ||
-	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_proof", FALSE, lib->ns)) {
+	if (!m->signed_octets.len || m->proof_sent || m->login_sent ||
+	    (!m->profile_auth && !lib->settings->get_bool(lib->settings,
+					"%s.plugins.eap-oc.lab_proof", FALSE, lib->ns))) {
 		DBG1(DBG_IKE, "OpenConnect certificate proof unavailable");
 		return FAILED;
 	}
@@ -708,8 +726,9 @@ static status_t login_response(struct method *m, ike_sa_t *sa, eap_payload_t **o
 	chunk_t user = chunk_empty, password, wire;
 	int len;
 
-	if (!m->proof_sent || !m->credential_id || !authenticated_server(sa, m->server) ||
-	    !lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_login", FALSE, lib->ns)) {
+	if (!m->proof_sent || m->login_sent || !m->credential_id || !authenticated_server(sa, m->server) ||
+	    (!m->profile_auth && !lib->settings->get_bool(lib->settings,
+					"%s.plugins.eap-oc.lab_login", FALSE, lib->ns))) {
 		DBG1(DBG_IKE, "OpenConnect stopped at password form");
 		return FAILED;
 	}
@@ -776,10 +795,19 @@ static status_t process_request(eap_method_t *method, eap_payload_t *in,
 	    m->sa_id != sa->get_unique_id(sa) ||
 	    !m->server->equals(m->server, sa->get_other_id(sa)))
 		return FAILED;
-	if (auth_expired(m) || oc_eap_ac_request(&m->exchange, data.ptr, data.len))
+	if (auth_expired(m))
 		return FAILED;
+	len = oc_eap_ac_request(&m->exchange, data.ptr, data.len);
+	if (len) {
+		DBG1(DBG_IKE, "OpenConnect rejected EAP request (code %d)", len);
+		return FAILED;
+	}
 	m->id = m->exchange.id;
 	if (m->exchange.agg.event == OC_AGG_COMPLETE) {
+		if (m->profile_auth) {
+			DBG1(DBG_IKE, "OpenConnect profile authentication stopped at XML completion");
+			return FAILED;
+		}
 		/* Restrict this experimental completion profile to the test domain.
 		 * No negotiation or fallback from a key-generating method. The DN
 		 * form names only the lab gateway from the eap-dn-static scenario. */

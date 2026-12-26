@@ -347,6 +347,17 @@ if [ "$3" = client ]; then
 	esac
 fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
+if [ "$3" = client ]; then
+	case "$5" in
+	eap-login-profile*)
+		proof_setting=
+		login_setting="auth_host = server.example"
+		case "$5" in
+		eap-login-profile-wrong) login_setting="auth_host = other.example" ;;
+		eap-login-profile-mixed) proof_setting="lab_proof = yes" ;;
+		esac ;;
+	esac
+fi
 local_id=$3.example
 remote_id=$4.example
 redir_setting=test_redirect
@@ -676,6 +687,11 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 		if printf '%s\n' "$result" | grep -Eq 'ESTABLISHED|INSTALLED'; then exit 1; fi
 	done
 	case "$mode" in
+	eap-login-profile-wrong|eap-login-profile-mixed)
+		docker exec "$client" grep -F 'OpenConnect refused profile authentication settings' /tmp/ike.log
+		docker exec "$server" sh -ec 'if grep -q "Test peer verified OpenConnect init" /tmp/ike.log; then exit 1; fi'
+		echo "PASS $mode refused before init"
+		exit 0 ;;
 	eap-query-local|eap-query-missing|eap-query-host)
 		if [ "$mode" = eap-query-local ]; then
 			docker exec "$server" grep -F 'Test peer refused group ID as user identity' /tmp/ike.log
@@ -720,7 +736,7 @@ if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mis
 	docker exec "$server" grep -F 'Test peer verified OpenConnect init' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect received certificate challenge' /tmp/ike.log
 	case "$mode" in
-	eap|eap-redirect|eap-gateway|eap-pushed)
+	eap|eap-redirect|eap-gateway|eap-pushed|eap-login-profile)
 		docker exec "$server" grep -F 'Test peer verified certificate proof' /tmp/ike.log
 		docker exec "$server" grep -F 'Test peer verified login fixture' /tmp/ike.log
 		expected='OpenConnect stopped at unprocessed configuration' ;;
@@ -1017,6 +1033,9 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-host
 	scenario eap-ambiguous
 	scenario eap-login-off
+	scenario eap-login-profile
+	scenario eap-login-profile-wrong
+	scenario eap-login-profile-mixed
 	scenario eap-login-ambiguous
 	scenario eap-login-missing
 	scenario eap-login-other
