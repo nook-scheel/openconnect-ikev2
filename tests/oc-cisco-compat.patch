@@ -276,3 +276,152 @@
  		return NEED_MORE;
  	}
  	if (!update_cfg_candidates(this, TRUE))
+--- a/src/libcharon/encoding/message.c	2026-12-26 11:27:03
++++ b/src/libcharon/encoding/message.c	2026-12-26 11:26:20
+@@ -189,6 +189,7 @@
+ static payload_rule_t ike_auth_i_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_EAP,						0,	1,						TRUE,	TRUE},
+ 	{PLV2_AUTH,						0,	1,						TRUE,	TRUE},
+@@ -246,6 +247,7 @@
+ static payload_rule_t ike_auth_r_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	TRUE},
+ 	{PLV2_EAP,						0,	1,						TRUE,	TRUE},
+ 	{PLV2_AUTH,						0,	1,						TRUE,	TRUE},
+@@ -292,6 +294,7 @@
+ static payload_rule_t informational_i_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_CONFIGURATION,			0,	1,						TRUE,	FALSE},
+ 	{PLV2_DELETE,					0,	MAX_DELETE_PAYLOADS,	TRUE,	FALSE},
+@@ -320,6 +323,7 @@
+ static payload_rule_t informational_r_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_CONFIGURATION,			0,	1,						TRUE,	FALSE},
+ 	{PLV2_DELETE,					0,	MAX_DELETE_PAYLOADS,	TRUE,	FALSE},
+@@ -348,6 +352,7 @@
+ static payload_rule_t create_child_sa_i_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_SECURITY_ASSOCIATION,		1,	1,						TRUE,	FALSE},
+ 	{PLV2_NONCE,					1,	1,						TRUE,	FALSE},
+@@ -384,6 +389,7 @@
+ static payload_rule_t create_child_sa_r_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	TRUE},
+ 	{PLV2_SECURITY_ASSOCIATION,		1,	1,						TRUE,	FALSE},
+ 	{PLV2_NONCE,					1,	1,						TRUE,	FALSE},
+@@ -420,6 +426,7 @@
+ static payload_rule_t ike_intermediate_i_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_KEY_EXCHANGE,				0,	1,						TRUE,	FALSE},
+ 	{PL_UNKNOWN,					0,  MAX_UNKNOWN_PAYLOADS,   TRUE,   FALSE},
+@@ -441,6 +448,7 @@
+ static payload_rule_t ike_intermediate_r_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	TRUE},
+ 	{PLV2_KEY_EXCHANGE,				0,	1,						TRUE,	FALSE},
+ 	{PL_UNKNOWN,					0,  MAX_UNKNOWN_PAYLOADS,   TRUE,   FALSE},
+@@ -462,6 +470,7 @@
+ static payload_rule_t ike_followup_ke_i_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	FALSE},
+ 	{PLV2_KEY_EXCHANGE,				1,	1,						TRUE,	FALSE},
+ 	{PL_UNKNOWN,					0,  MAX_UNKNOWN_PAYLOADS,   TRUE,   FALSE},
+@@ -483,6 +492,7 @@
+ static payload_rule_t ike_followup_ke_r_rules[] = {
+ /*	payload type					min	max						encr	suff */
+ 	{PLV2_FRAGMENT,					0,	1,						TRUE,	TRUE},
++	{PLV1_FRAGMENT,					0,	1,						FALSE,	TRUE},
+ 	{PLV2_NOTIFY,					0,	MAX_NOTIFY_PAYLOADS,	TRUE,	TRUE},
+ 	{PLV2_KEY_EXCHANGE,				1,	1,						TRUE,	FALSE},
+ 	{PL_UNKNOWN,					0,  MAX_UNKNOWN_PAYLOADS,   TRUE,   FALSE},
+@@ -2515,7 +2525,8 @@
+ 
+ 		/* an encrypted (fragment) payload MUST be the last one, so STOP here.
+ 		 * decryption is done later */
+-		if (type == PLV2_ENCRYPTED || type == PLV2_FRAGMENT)
++		if (type == PLV2_ENCRYPTED || type == PLV2_FRAGMENT ||
++			type == PLV1_FRAGMENT)
+ 		{
+ 			DBG2(DBG_ENC, "%N payload found, stop parsing",
+ 				 payload_type_names, type);
+@@ -3286,7 +3297,8 @@
+ 	 * reassembling the original message */
+ 	this->parser->destroy(this->parser);
+ 	this->parser = NULL;
+-	if (fragment->get_major_version(fragment) == IKEV1_MAJOR_VERSION)
++	if (fragment->get_major_version(fragment) == IKEV1_MAJOR_VERSION ||
++		fragment->get_payload(fragment, PLV1_FRAGMENT))
+ 	{
+ 		/* we store the fragment ID in the message ID field, which should be
+ 		 * zero for fragments, but make sure */
+--- a/src/libcharon/encoding/payloads/payload.c	2025-11-07 22:05:36
++++ b/src/libcharon/encoding/payloads/payload.c	2026-12-26 11:26:02
+@@ -301,7 +301,7 @@
+ 			{
+ 				return TRUE;
+ 			}
+-			if (type == PLV2_FRAGMENT)
++			if (type == PLV2_FRAGMENT || type == PLV1_FRAGMENT)
+ 			{
+ 				return TRUE;
+ 			}
+--- a/src/libcharon/sa/ikev2/task_manager_v2.c	2026-12-07 10:28:13
++++ b/src/libcharon/sa/ikev2/task_manager_v2.c	2026-12-26 11:26:39
+@@ -1521,6 +1521,33 @@
+ 
+ 	fragment = (encrypted_fragment_payload_t*)msg->get_payload(msg,
+ 															   PLV2_FRAGMENT);
++	if (!fragment && lib->settings->get_bool(lib->settings,
++					"%s.eap_oc_cisco_fragmentation", FALSE, lib->ns) &&
++		msg->get_payload(msg, PLV1_FRAGMENT))
++	{
++		/* Cisco's proprietary fragmentation encapsulates chunks of a
++		 * complete IKEv2 message in IKEv1-style fragment payloads */
++		if (!*defrag)
++		{
++			*defrag = message_create_defrag(msg);
++			if (!*defrag)
++			{
++				return FAILED;
++			}
++		}
++		status = (*defrag)->add_fragment(*defrag, msg);
++		if (status == SUCCESS)
++		{
++			status = this->ike_sa->process_message(this->ike_sa, *defrag);
++			if (status == SUCCESS)
++			{
++				status = NEED_MORE;
++			}
++			(*defrag)->destroy(*defrag);
++			*defrag = NULL;
++		}
++		return status;
++	}
+ 	if (!fragment)
+ 	{
+ 		/* ignore reassembled messages, we collected their fragments below */
