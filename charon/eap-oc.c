@@ -280,6 +280,10 @@ static bool network_policy(ike_sa_t *sa)
 		return FALSE;
 	if (streq(mode, "host"))
 		return forwarding_off("/proc/sys/net/ipv4/conf");
+	/* Режим VTI: маршрутизацию пакетов и NAT выполняет интерфейс XFRM хоста.
+	 * Здесь проверяем только включённую пересылку IPv4. */
+	if (streq(mode, "vti"))
+		return !forwarding_off("/proc/sys/net/ipv4/conf");
 	if (streq(mode, "gateway") && gateway_policy(sa)) {
 		DBG1(DBG_IKE, "OpenConnect verified gateway traffic selectors");
 		return TRUE;
@@ -500,9 +504,10 @@ static bool bind_profile(struct method *m, ike_sa_t *sa)
 	auth_host = lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.auth_host",
 					  NULL, lib->ns);
 	if (auth_host) {
+		const char *mode = lib->settings->get_str(lib->settings,
+					"%s.plugins.eap-oc.mode", "host", lib->ns);
 		if (!match || !*auth_host || strcasecmp(auth_host, host) ||
-		    strcmp(lib->settings->get_str(lib->settings, "%s.plugins.eap-oc.mode",
-						  "host", lib->ns), "host") ||
+		    (strcmp(mode, "host") && strcmp(mode, "vti")) ||
 		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_proof", FALSE, lib->ns) ||
 		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_login", FALSE, lib->ns) ||
 		    lib->settings->get_bool(lib->settings, "%s.plugins.eap-oc.lab_static", FALSE, lib->ns)) {

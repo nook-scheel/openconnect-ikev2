@@ -59,7 +59,7 @@ if [ "$image" = oc-ike6-dev:local ]; then
 	esac
 	server=$(image=$service_image peer -v "$dir/oc-responder.so:$plugin:ro")
 	case "$mode" in
-	eap-forward4|eap-gateway*) forward4=1 ;;
+	eap-forward4|eap-gateway*|eap-vti) forward4=1 ;;
 	eap-forward6) forward6=1 ;;
 	esac
 	client=$(peer -v "$binary:/opt/oc:ro" -v "$dir/oc-peer.so:$plugin:ro")
@@ -306,7 +306,7 @@ if [ "$1" != eap-filter ]; then leaf matching 'VPN Users'; fi
 if [ "$1" = eap-ambiguous ]; then leaf second 'VPN Users'; fi
 PEER
 case "$mode" in
-eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*|eap-*-static|eap-static|eap-pushed|eap-short|eap-expired|eap-redirect-denied)
+eap|eap-redirect|eap-gateway|eap-wrong-key|eap-login*|eap-vti|eap-*-static|eap-static|eap-pushed|eap-short|eap-expired|eap-redirect-denied)
 	docker exec "$client" cat /etc/swanctl/x509/matching.pem |
 		docker exec -i "$server" sh -ec 'cat >/tmp/expected.pem
 		openssl crl2pkcs7 -nocrl -certfile /tmp/expected.pem -outform DER -out /tmp/expected.p7b'
@@ -338,6 +338,9 @@ eap-short)
 	else completion_setting="test_short = yes"; fi ;;
 eap-pushed) if [ "$3" = client ]; then completion_setting="lab_static = yes"; fi ;;
 eap-login-profile) if [ "$3" = server ]; then cisco_settings="test_session_ack = yes"; fi ;;
+eap-vti)
+	if [ "$3" = server ]; then cisco_settings="test_session_ack = yes"
+	else cisco_settings="mode = vti"; fi ;;
 esac
 proof_setting=
 login_setting=
@@ -350,7 +353,7 @@ fi
 if [ "$3" = client ] && [ "$5" != eap-default ]; then proof_setting="lab_proof = yes"; fi
 if [ "$3" = client ]; then
 	case "$5" in
-	eap-login-profile*)
+	eap-login-profile*|eap-vti)
 		proof_setting=
 		login_setting="auth_host = server.example"
 		case "$5" in
@@ -678,7 +681,7 @@ eap-redirect-denied|eap-gateway-tcp-subset-static|eap-gateway-tcp-source-static)
 	echo "PASS $mode rejected selectors and removed IKE SA"
 	exit 0 ;;
 esac
-if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ] && [ "$mode" != eap-login-profile ]; then
+if [ "$static" = 0 ] && [ "$image" = oc-ike6-dev:local ] && [ "$mode" != eap-mismatch ] && [ "$mode" != eap-redirect-bad ] && [ "$mode" != eap-login-profile ] && [ "$mode" != eap-vti ]; then
 	if oc negotiate oc-host oc-data; then exit 1; fi
 	for node in "$client" "$server"; do
 		docker exec "$node" sh -ec 'if grep -Eiq "fixture(&|26)|66697874757265|<password>" /tmp/ike.log; then exit 1; fi'
@@ -813,7 +816,7 @@ if ! oc negotiate oc-host oc-data; then
 	exit 1
 fi
 fi
-if [ "$mode" = eap-login-profile ]; then
+if [ "$mode" = eap-login-profile ] || [ "$mode" = eap-vti ]; then
 	docker exec "$server" grep -F 'Test peer verified session completion ACK' /tmp/ike.log
 	docker exec "$client" grep -F 'OpenConnect sending profile session ACK' /tmp/ike.log
 fi
@@ -1039,6 +1042,7 @@ if [ "${2-}" = --eap ]; then
 	scenario eap-ambiguous
 	scenario eap-login-off
 	scenario eap-login-profile
+	scenario eap-vti
 	scenario eap-login-profile-wrong
 	scenario eap-login-profile-mixed
 	scenario eap-login-ambiguous
